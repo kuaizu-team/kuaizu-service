@@ -120,7 +120,7 @@ func (s *Server) CreateOrder(ctx echo.Context) error {
 }
 
 // GetOrder handles GET /orders/{id}
-func (s *Server) GetOrder(ctx echo.Context, id int) error {
+func (s *Server) GetOrder(ctx echo.Context, id int, params api.GetOrderParams) error {
 	userID := GetUserID(ctx)
 
 	order, err := s.svc.Order.GetOrder(ctx.Request().Context(), userID, id)
@@ -128,7 +128,15 @@ func (s *Server) GetOrder(ctx echo.Context, id int) error {
 		return mapServiceError(ctx, err)
 	}
 
-	return Success(ctx, order.ToVO())
+	vo := order.ToVO()
+	if params.IncludeSmsReceipt != nil && *params.IncludeSmsReceipt {
+		if receipt := s.svc.SmsNotice.OrderReceipt(ctx.Request().Context(), userID, order); receipt != nil {
+			vo.SmsReceipt = &api.SmsDeliveryReceipt{
+				Status: api.SmsDeliveryReceiptStatus(receipt.Status), ErrorCode: receipt.ErrorCode,
+			}
+		}
+	}
+	return Success(ctx, vo)
 }
 
 // InitiatePayment handles POST /orders/{id}/pay
