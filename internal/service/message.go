@@ -183,6 +183,15 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 		page = *config.PagePath
 	}
 
+	if bizKey == repository.ScheduleReminder || bizKey == repository.ScheduleBooking {
+		current, err := repository.NewScheduleRepository(s.repo.DB()).ReminderCurrent(ctx, delivery.ID, bizKey)
+		if err != nil {
+			return config.TemplateID, err
+		}
+		if !current {
+			return config.TemplateID, permanentSubscribeDeliveryError{err: errors.New("schedule no longer due")}
+		}
+	}
 	claimed, claimErr := s.repo.WxSubscribeDelivery.BeginDispatch(ctx, delivery.ID, delivery.AttemptCount)
 	if claimErr != nil {
 		return config.TemplateID, fmt.Errorf("persist dispatch intent: %w", claimErr)

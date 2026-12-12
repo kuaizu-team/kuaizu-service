@@ -101,6 +101,7 @@ func TestJointCreateAtomicNotificationsAndIdempotence(t *testing.T) {
 						m.ExpectRollback()
 					} else {
 						second.WillReturnResult(sqlmock.NewResult(2, 1))
+						m.ExpectExec("UPDATE schedule_reminder_quota").WithArgs(8, ScheduleBooking).WillReturnResult(sqlmock.NewResult(0, 0))
 						m.ExpectExec("INSERT INTO schedule_notice").WithArgs(8, int64(42), "你被加入共同日程：见面").WillReturnResult(sqlmock.NewResult(1, 1))
 						m.ExpectCommit()
 					}

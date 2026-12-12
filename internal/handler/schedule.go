@@ -108,6 +108,9 @@ func (s *Server) saveSchedule(c echo.Context) error {
 		c.Logger().Error("save schedule failed")
 		return InternalError(c, "日程保存失败")
 	}
+	if !item.Completed && s.svc != nil && s.svc.Message != nil {
+		s.svc.Message.DispatchScheduleReminder(item.ID)
+	}
 	return Success(c, item)
 }
 func (s *Server) deleteSchedule(c echo.Context) error {

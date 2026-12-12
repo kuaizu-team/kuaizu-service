@@ -207,6 +207,14 @@ func (s *Server) scheduleJointCreate(c echo.Context) error {
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
+	if s.svc != nil && s.svc.Message != nil {
+		if result.BookingDelivery > 0 {
+			s.svc.Message.DispatchCommittedSubscribe(result.BookingDelivery)
+		}
+		for _, id := range result.ReminderIDs {
+			s.svc.Message.DispatchScheduleReminder(id)
+		}
+	}
 	return Success(c, result)
 }
 func (s *Server) scheduleJointPeople(c echo.Context) error {
@@ -247,5 +255,9 @@ func (s *Server) scheduleNotices(c echo.Context) error {
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
-	return Success(c, items)
+	counts, err := s.scheduleRepo().ReminderCounts(ctx, uid)
+	if err != nil {
+		return Success(c, items)
+	}
+	return c.JSON(http.StatusOK, echo.Map{"code": 200, "message": "操作成功", "data": items, "reminderCounts": counts})
 }

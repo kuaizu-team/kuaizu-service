@@ -94,6 +94,7 @@ func main() {
 		log.Fatalf("Failed to initialize WeChat subscribe delivery: %v", err)
 	}
 	svc.Message.StartSubscribeDeliveryRecovery(ctx)
+	svc.Message.StartScheduleReminders(ctx)
 	svc.WelcomeEmail.StartPendingRecovery(ctx)
 	svc.Payment.StartOrderDeliveryRecovery(ctx)
 	server := handler.NewServer(repo, svc)

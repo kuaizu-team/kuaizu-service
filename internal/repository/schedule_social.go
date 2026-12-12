@@ -246,10 +246,12 @@ func scheduleInsert(ctx context.Context, tx *sqlx.Tx, uid int, item models.Sched
 }
 
 type ScheduleAddResult struct {
-	ID                int64 `json:"id"`
-	NeedsConfirmation bool  `json:"needsConfirmation"`
-	Conflicts         []int `json:"conflicts"`
-	Existing          bool  `json:"existing"`
+	BookingDelivery   int64   `json:"-"`
+	ReminderIDs       []int64 `json:"-"`
+	ID                int64   `json:"id"`
+	NeedsConfirmation bool    `json:"needsConfirmation"`
+	Conflicts         []int   `json:"conflicts"`
+	Existing          bool    `json:"existing"`
 }
 
 func (r *ScheduleRepository) CopyShare(ctx context.Context, uid int, token string, allow bool) (ScheduleAddResult, error) {
@@ -396,10 +398,18 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 		return result, err
 	}
 	for _, id := range ids {
-		if _, err = scheduleInsert(ctx, tx, id, item, &result.ID); err != nil {
+		item.ID, err = scheduleInsert(ctx, tx, id, item, &result.ID)
+		if err != nil {
 			return result, err
 		}
+		result.ReminderIDs = append(result.ReminderIDs, item.ID)
 		if id != uid {
+			if token != "" {
+				result.BookingDelivery, err = queueScheduleReminder(ctx, tx, id, item, uid)
+				if err != nil {
+					return result, err
+				}
+			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO schedule_notice(user_id,joint_id,message) VALUES(?,?,?)`, id, result.ID, "你被加入共同日程："+item.Title); err != nil {
 				return result, err
 			}

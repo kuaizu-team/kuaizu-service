@@ -99,6 +99,16 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 	`, config.UserID, config.BizKey, templateID, result, config.Status, source); err != nil {
 		return fmt.Errorf("record subscribe status history: %w", err)
 	}
+	if config.BizKey == ScheduleBooking || config.BizKey == ScheduleReminder {
+		if source == "client_sync" && result == "accept" {
+			_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_quota(user_id,biz_key,remaining) VALUES(?,?,1) ON DUPLICATE KEY UPDATE remaining=remaining+1", config.UserID, config.BizKey)
+		} else if source == "wechat_send" && result == "reject" {
+			_, err = tx.ExecContext(ctx, "UPDATE schedule_reminder_quota SET remaining=0 WHERE user_id=? AND biz_key=?", config.UserID, config.BizKey)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit subscribe status transaction: %w", err)
 	}

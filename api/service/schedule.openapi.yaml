@@ -585,9 +585,7 @@ paths:
   /users/me/schedule-social/notices:
     get:
       operationId: scheduleNoticesList
-      description: >-
-        Latest 100 personal notices, polled while schedule page is visible. Does not send external WeChat
-        subscription messages.
+      description: Latest personal notices and remaining one-time WeChat grants.
       responses:
         '200':
           description: Standard code/message/data envelope
@@ -596,6 +594,13 @@ paths:
               schema:
                 type: object
                 properties:
+                  reminderCounts:
+                    type: object
+                    properties:
+                      MSG_SCHEDULE_BOOKING:
+                        type: integer
+                      MSG_SCHEDULE_REMINDER:
+                        type: integer
                   code:
                     type: integer
                   message:
