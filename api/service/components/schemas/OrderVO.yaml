@@ -53,6 +53,8 @@ properties:
     nullable: true
     enum: [pending, success, failed]
     description: Paid message delivery status
+  smsReceipt:
+    $ref: ./SmsDeliveryReceipt.yaml
   pushRetryCount:
     type: integer
     description: Number of manual delivery retries

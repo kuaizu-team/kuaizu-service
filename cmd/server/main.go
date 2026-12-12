@@ -94,6 +94,7 @@ func main() {
 		log.Fatalf("Failed to initialize WeChat subscribe delivery: %v", err)
 	}
 	svc.Message.StartSubscribeDeliveryRecovery(ctx)
+	svc.Message.StartScheduleReminders(ctx)
 	svc.WelcomeEmail.StartPendingRecovery(ctx)
 	svc.Payment.StartOrderDeliveryRecovery(ctx)
 	server := handler.NewServer(repo, svc)
@@ -217,6 +218,7 @@ func main() {
 	apiGroup.GET("/recommendations/podcasts", server.ListRecommendationPodcasts)
 	apiGroup.GET("/recommendations/news", server.ListRecommendationNews)
 
+	server.RegisterScheduleRoutes(apiGroup)
 	api.RegisterHandlers(apiGroup, server)
 
 	// WeChat Pay callback (no auth required)

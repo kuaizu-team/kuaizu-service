@@ -11,6 +11,13 @@ get:
   summary: 查询订单状态
   description: 轮询查单使用
   operationId: getOrder
+  parameters:
+    - name: includeSmsReceipt
+      in: query
+      required: false
+      schema:
+        type: boolean
+      description: 查询当前用户订单关联短信的运营商回执
   responses:
     '200':
       description: 成功

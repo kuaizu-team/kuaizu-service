@@ -1,0 +1,164 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jmoiron/sqlx"
+	"github.com/kuaizu-team/kuaizu-service/internal/models"
+)
+
+const (
+	ScheduleBooking  = "MSG_SCHEDULE_BOOKING"
+	ScheduleReminder = "MSG_SCHEDULE_REMINDER"
+)
+
+func (r *ScheduleRepository) ReminderCounts(ctx context.Context, uid int) (map[string]int64, error) {
+	var rows []struct {
+		Key       string `db:"biz_key"`
+		Remaining int64
+	}
+	if err := r.db.SelectContext(ctx, &rows, "SELECT biz_key,remaining FROM schedule_reminder_quota WHERE user_id=?", uid); err != nil {
+		return nil, err
+	}
+	counts := map[string]int64{ScheduleBooking: 0, ScheduleReminder: 0}
+	for _, row := range rows {
+		counts[row.Key] = row.Remaining
+	}
+	return counts, nil
+}
+
+func reminderText(value, fallback string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if value == "" {
+		return fallback
+	}
+	if chars := []rune(value); len(chars) > 20 {
+		return string(chars[:20])
+	}
+	return value
+}
+
+func reminderSlot(item models.Schedule) string {
+	if item.AllDay {
+		return item.Date + " all"
+	}
+	return item.Date + " " + *item.Time
+}
+
+// Reserve one grant, the unique occurrence and its durable outbox entry atomically.
+func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item models.Schedule, creator int) (int64, error) {
+	key := ScheduleReminder
+	if creator != 0 {
+		key = ScheduleBooking
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE schedule_reminder_quota SET remaining=remaining-1 WHERE user_id=? AND biz_key=? AND remaining>0", uid, key)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return 0, err
+	}
+	start, end := "00:00", "23:59"
+	if !item.AllDay {
+		start = *item.Time
+		end = start
+		if item.EndTime != nil {
+			end = *item.EndTime
+		}
+	}
+	remark := reminderText(item.Notes, "点击查看日程")
+	data := map[string]string{"title": reminderText(item.Title, "日程"), "start": start, "end": end, "remark": remark}
+	if creator != 0 {
+		var name string
+		if err := tx.GetContext(ctx, &name, "SELECT COALESCE(nickname,'') FROM user WHERE id=?", creator); err != nil {
+			return 0, err
+		}
+		data["person"] = reminderText(name, "好友")
+		data["remark"] = item.Date + " 共同日程"
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return 0, err
+	}
+	path := "pages/schedule/schedule?date=" + item.Date
+	id, err := CreateWxSubscribeDeliveryTx(ctx, tx, &models.WxSubscribeDelivery{UserID: uid, BizKey: key, BusinessData: string(payload), PagePath: &path, Status: models.WxSubscribeDeliveryPending})
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_event(schedule_id,biz_key,slot,delivery_id) VALUES(?,?,?,?)", item.ID, key, reminderSlot(item), id)
+	return id, err
+}
+
+// Schedule dates are Shanghai wall time. Check both days across midnight.
+const reminderDue = `s.completed=0 AND s.schedule_date BETWEEN DATE(?) AND DATE(DATE_ADD(?,INTERVAL 30 MINUTE))
+ AND ((s.all_day=1 AND TIMESTAMP(s.schedule_date,'08:00:00') BETWEEN DATE_SUB(?,INTERVAL 5 MINUTE) AND ?)
+ OR (s.all_day=0 AND TIMESTAMP(s.schedule_date,s.schedule_time)>? AND TIMESTAMP(s.schedule_date,s.schedule_time)<=DATE_ADD(?,INTERVAL 30 MINUTE)))`
+const reminderSlotSQL = `CONCAT(DATE_FORMAT(s.schedule_date,'%Y-%m-%d'),' ',IF(s.all_day=1,'all',TIME_FORMAT(s.schedule_time,'%H:%i')))`
+const unqueuedReminder = ` NOT EXISTS (SELECT 1 FROM schedule_reminder_event e WHERE e.schedule_id=s.id AND e.biz_key='MSG_SCHEDULE_REMINDER' AND e.slot=` + reminderSlotSQL + `)`
+
+func (r *ScheduleRepository) DueReminders(ctx context.Context, now string) ([]int64, error) {
+	// Only definitively failed sends release a grant. Unknown outcomes remain reserved.
+	var failed []int64
+	if err := r.db.SelectContext(ctx, &failed, `SELECT e.delivery_id FROM schedule_reminder_event e JOIN wx_subscribe_delivery d ON d.id=e.delivery_id WHERE e.refunded=0 AND d.status='FAILED' LIMIT 100`); err != nil {
+		return nil, err
+	}
+	for _, id := range failed {
+		if _, err := r.db.ExecContext(ctx, `UPDATE schedule_reminder_event e JOIN wx_subscribe_delivery d ON d.id=e.delivery_id
+ JOIN schedule_reminder_quota q ON q.user_id=d.user_id AND q.biz_key=e.biz_key
+ SET e.refunded=1,q.remaining=q.remaining+1 WHERE e.delivery_id=? AND e.refunded=0 AND d.status='FAILED'`, id); err != nil {
+			return nil, err
+		}
+	}
+	var ids []int64
+	err := r.db.SelectContext(ctx, &ids, `SELECT s.id FROM schedule_reminder_quota q JOIN user_schedule s ON s.user_id=q.user_id
+ WHERE q.biz_key=? AND q.remaining>0 AND `+reminderDue+" AND "+unqueuedReminder+`
+ ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT 200`, ScheduleReminder, now, now, now, now, now, now)
+	return ids, err
+}
+
+func (r *ScheduleRepository) QueueDueReminder(ctx context.Context, id int64, now string) (int64, error) {
+	tx, err := r.db.BeginTxx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var row struct {
+		models.Schedule
+		UserID int `db:"user_id"`
+	}
+	err = tx.GetContext(ctx, &row, "SELECT user_id,"+scheduleSocialColumns+" FROM user_schedule s WHERE s.id=? AND "+reminderDue+" AND "+unqueuedReminder+" FOR UPDATE", id, now, now, now, now, now, now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	delivery, err := queueScheduleReminder(ctx, tx, row.UserID, row.Schedule, 0)
+	if err != nil {
+		return 0, err
+	}
+	return delivery, tx.Commit()
+}
+
+func ScheduleNow() string {
+	return time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
+}
+
+func (r *ScheduleRepository) ReminderCurrent(ctx context.Context, id int64, key string) (bool, error) {
+	query := `SELECT COUNT(*) FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
+ WHERE e.delivery_id=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
+	args := []any{id}
+	if key == ScheduleReminder {
+		now := ScheduleNow()
+		query += " AND " + reminderDue
+		args = append(args, now, now, now, now, now, now)
+	}
+	var n int
+	err := r.db.GetContext(ctx, &n, query, args...)
+	return n == 1, err
+}
