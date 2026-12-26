@@ -361,8 +361,9 @@ func (s *MessageService) GetMsgTemplatesByBizKeys(ctx context.Context, bizKeys [
 
 // SyncSubscribeStatus syncs user subscription status from frontend
 type TemplateSyncResult struct {
-	BizKey string
-	Result string // accept, reject, ban
+	RequestKey string
+	BizKey     string
+	Result     string // accept, reject, ban
 }
 
 func (s *MessageService) SyncSubscribeStatus(ctx context.Context, userID int, syncResults []TemplateSyncResult) error {
@@ -386,9 +387,10 @@ func (s *MessageService) SyncSubscribeStatus(ctx context.Context, userID int, sy
 
 		// 2. Upsert
 		err = s.repo.SubscribeConfig.UpsertWithHistory(ctx, &models.SubscribeConfig{
-			UserID: userID,
-			BizKey: res.BizKey,
-			Status: status,
+			UserID:     userID,
+			BizKey:     res.BizKey,
+			RequestKey: res.RequestKey,
+			Status:     status,
 		}, config.TemplateID, res.Result, "client_sync")
 		if err != nil {
 			log.Printf("[MessageService.SyncSubscribeStatus] upsert failed for %s: %v", res.BizKey, err)

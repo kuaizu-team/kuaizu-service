@@ -8,9 +8,12 @@ import (
 	"github.com/kuaizu-team/kuaizu-service/internal/repository"
 	"github.com/labstack/echo/v4"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 )
+
+var scheduleRequestKey = regexp.MustCompile("^[a-zA-Z0-9-]{16,64}$")
 
 // RegisterScheduleRoutes uses the existing authenticated API group.
 func (s *Server) RegisterScheduleRoutes(g *echo.Group) {
@@ -72,7 +75,8 @@ func (s *Server) listSchedules(c echo.Context) error {
 func (s *Server) saveSchedule(c echo.Context) error {
 	var request struct {
 		models.Schedule
-		Completion *bool `json:"completed"`
+		RequestKey string `json:"requestKey"`
+		Completion *bool  `json:"completed"`
 	}
 	if err := c.Bind(&request); err != nil {
 		return BadRequest(c, "日程格式错误")
@@ -96,10 +100,17 @@ func (s *Server) saveSchedule(c echo.Context) error {
 		item.ID = id
 	}
 	var err error
+	dispatch := true
 	if item.ID == 0 {
-		err = s.scheduleRepo().Create(c.Request().Context(), GetUserID(c), &item)
+		if request.RequestKey != "" && !scheduleRequestKey.MatchString(request.RequestKey) {
+			return BadRequest(c, "请求标识无效")
+		}
+		dispatch, err = s.scheduleRepo().Create(c.Request().Context(), GetUserID(c), &item, request.RequestKey)
 	} else {
 		err = s.scheduleRepo().Update(c.Request().Context(), GetUserID(c), &item, request.Completion)
+	}
+	if errors.Is(err, repository.ErrScheduleRule) {
+		return BadRequest(c, err.Error())
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return NotFound(c, "日程不存在")
@@ -108,7 +119,7 @@ func (s *Server) saveSchedule(c echo.Context) error {
 		c.Logger().Error("save schedule failed")
 		return InternalError(c, "日程保存失败")
 	}
-	if !item.Completed && s.svc != nil && s.svc.Message != nil {
+	if dispatch && !item.Completed && s.svc != nil && s.svc.Message != nil {
 		s.svc.Message.DispatchScheduleReminder(item.ID)
 	}
 	return Success(c, item)

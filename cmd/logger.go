@@ -2,10 +2,17 @@ package cmd
 
 import (
 	"fmt"
+	"regexp"
 
 	"github.com/labstack/echo/v4"
 	echomiddleware "github.com/labstack/echo/v4/middleware"
 )
+
+var scheduleSharePath = regexp.MustCompile(`(/schedule-social/(?:view|copy)/)[^/?#]+`)
+
+func logRequestURI(uri string) string {
+	return scheduleSharePath.ReplaceAllString(uri, "${1}[redacted]")
+}
 
 func NewRequestLogger() echo.MiddlewareFunc {
 	return echomiddleware.RequestLoggerWithConfig(echomiddleware.RequestLoggerConfig{
@@ -32,6 +39,8 @@ func NewRequestLogger() echo.MiddlewareFunc {
 			if v.URI == "/health" {
 				return nil
 			}
+
+			v.URI = logRequestURI(v.URI)
 
 			// Method color
 			methodColor := cyan

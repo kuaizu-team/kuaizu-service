@@ -2,6 +2,10 @@ type: object
 required:
   - templates
 properties:
+  requestKey:
+    type: string
+    pattern: "^[a-zA-Z0-9-]{16,64}$"
+    description: 日程订阅一次授权对应一个标识，重传复用，其他订阅不受影响。
   templates:
     type: array
     description: 模板授权结果列表

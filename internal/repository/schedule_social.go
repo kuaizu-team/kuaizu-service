@@ -31,7 +31,7 @@ func (r *ScheduleRepository) SavePrivacy(ctx context.Context, uid int, p models.
 	_, err := r.db.ExecContext(ctx, `INSERT INTO schedule_privacy(user_id,team_details,member_contacts) VALUES(?,?,?) ON DUPLICATE KEY UPDATE team_details=VALUES(team_details),member_contacts=VALUES(member_contacts)`, uid, p.TeamDetails, p.MemberContacts)
 	return err
 }
-func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date string, id int64) (models.ScheduleShare, error) {
+func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date string, id int64, key string) (models.ScheduleShare, error) {
 	share := models.ScheduleShare{OwnerID: uid, Kind: kind, Date: date, Payload: "{}"}
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
@@ -39,6 +39,18 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 	}
 	defer tx.Rollback()
 	if err = scheduleLockUsers(ctx, tx, []int{uid}); err != nil {
+		return share, err
+	}
+	req := scheduleRequest{uid, "share", key}
+	previous, replay, err := req.reserve(ctx, tx, []any{kind, date, id})
+	if err != nil {
+		return share, err
+	}
+	if replay {
+		err = tx.GetContext(ctx, &share, "SELECT id,token,owner_id,kind,share_date FROM schedule_share WHERE id=? AND owner_id=? AND revoked=0 AND expires_at>NOW() FOR SHARE", previous, uid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return share, ErrScheduleAccess
+		}
 		return share, err
 	}
 	var count int
@@ -74,7 +86,7 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 	if err != nil {
 		return share, err
 	}
-	return share, tx.Commit()
+	return share, req.finish(ctx, tx, share.ID)
 }
 func (r *ScheduleRepository) Shares(ctx context.Context, uid int) ([]models.ScheduleShare, error) {
 	items := []models.ScheduleShare{}
@@ -429,7 +441,7 @@ func (r *ScheduleRepository) JointPeople(ctx context.Context, uid int, jid int64
 }
 
 // Creator cancellation removes all copies atomically; another participant only leaves their own copy.
-func (r *ScheduleRepository) LeaveJoint(ctx context.Context, uid int, jid int64) error {
+func (r *ScheduleRepository) LeaveJoint(ctx context.Context, uid int, jid int64, action string) error {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -438,6 +450,9 @@ func (r *ScheduleRepository) LeaveJoint(ctx context.Context, uid int, jid int64)
 	var creator int
 	if err = tx.GetContext(ctx, &creator, `SELECT creator_id FROM schedule_joint WHERE id=? FOR UPDATE`, jid); err != nil {
 		return ErrScheduleAccess
+	}
+	if action != "" && ((creator == uid && action != "cancel") || (creator != uid && action != "leave")) {
+		return fmt.Errorf("%w: 操作与参与身份不符，请刷新日程", ErrScheduleRule)
 	}
 	var own int64
 	if err = tx.GetContext(ctx, &own, `SELECT id FROM user_schedule WHERE joint_id=? AND user_id=?`, jid, uid); err != nil {

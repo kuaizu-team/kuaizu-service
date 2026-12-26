@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/jmoiron/sqlx"
@@ -182,6 +183,24 @@ func TestShareRevokedOrExpiredIsDeniedBeforeCopy(t *testing.T) {
 	}
 }
 
+func TestJointLeaveRejectsWrongActionBeforeDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		creator int
+		action  string
+	}{{7, "leave"}, {8, "cancel"}, {7, "unknown"}} {
+		r, m := socialMock(t)
+		m.ExpectBegin()
+		m.ExpectQuery("SELECT creator_id FROM schedule_joint .*FOR UPDATE").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"creator_id"}).AddRow(tc.creator))
+		m.ExpectRollback()
+		if err := r.LeaveJoint(context.Background(), 7, 42, tc.action); !errors.Is(err, ErrScheduleRule) {
+			t.Fatalf("invalid action: %v", err)
+		}
+		if err := m.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestJointLeaveAndCancelPreserveOtherSchedules(t *testing.T) {
 	for _, creator := range []int{7, 8} {
 		t.Run(fmt.Sprint(creator), func(t *testing.T) {
@@ -199,7 +218,11 @@ func TestJointLeaveAndCancelPreserveOtherSchedules(t *testing.T) {
 			}
 			m.ExpectExec("INSERT INTO schedule_notice").WithArgs(8, int64(42), message).WillReturnResult(sqlmock.NewResult(0, 1))
 			m.ExpectCommit()
-			if err := r.LeaveJoint(context.Background(), 7, 42); err != nil {
+			action := "leave"
+			if creator == 7 {
+				action = "cancel"
+			}
+			if err := r.LeaveJoint(context.Background(), 7, 42, action); err != nil {
 				t.Fatal(err)
 			}
 			if err := m.ExpectationsWereMet(); err != nil {
@@ -244,7 +267,7 @@ func TestJointSnapshotShareDoesNotGrantParticipation(t *testing.T) {
 	m.ExpectQuery("SELECT .* FROM user_schedule WHERE id=.*user_id=").WithArgs(int64(12), 7).WillReturnRows(sqlmock.NewRows([]string{"id", "title", "date", "all_day", "time", "end_date", "end_time", "completed", "location", "notes", "joint_id"}).AddRow(12, "共同安排", "2026-11-17", false, "09:00", "2026-11-17", "10:00", true, "教室", "已同意分享的备注", 42))
 	m.ExpectExec("INSERT INTO schedule_share").WithArgs(sqlmock.AnyArg(), 7, "item", "", scheduleSnapshotMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
 	m.ExpectCommit()
-	share, err := r.Share(context.Background(), 7, "item", "", 12)
+	share, err := r.Share(context.Background(), 7, "item", "", 12, "")
 	if err != nil {
 		t.Fatal(err)
 	}

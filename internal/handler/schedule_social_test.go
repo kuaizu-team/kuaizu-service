@@ -15,6 +15,9 @@ func TestScheduleSocialRejectsInvalidInputBeforeDatabase(t *testing.T) {
 		action                   func(*Server, echo.Context) error
 		param, value             string
 	}{
+		{"invalid create request key", http.MethodPost, "/schedules", `{"requestKey":"short","title":"test","date":"2026-11-17","allDay":true}`, (*Server).saveSchedule, "", ""},
+		{"invalid share request key", http.MethodPost, "/shares", `{"requestKey":"short","kind":"calendar"}`, (*Server).scheduleShares, "", ""},
+		{"invalid grant request key", http.MethodPost, "/user/subscribe", `{"requestKey":"short","templates":[]}`, (*Server).SyncUserSubscription, "", ""},
 		{"invalid share kind", http.MethodPost, "/shares", `{"kind":"everyone"}`, (*Server).scheduleShares, "", ""},
 		{"invalid day", http.MethodPost, "/shares", `{"kind":"day","date":"2026-02-30"}`, (*Server).scheduleShares, "", ""},
 		{"invalid token", http.MethodGet, "/view?date=2026-11-17", "", (*Server).scheduleViewShare, "token", "short"},

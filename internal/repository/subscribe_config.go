@@ -83,6 +83,13 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 	}
 	defer tx.Rollback()
 
+	if config.RequestKey != "" && source == "client_sync" && (config.BizKey == ScheduleBooking || config.BizKey == ScheduleReminder) {
+		request := scheduleRequest{config.UserID, config.BizKey, config.RequestKey}
+		if _, replay, err := request.reserve(ctx, tx, result); err != nil || replay {
+			return err
+		}
+	}
+
 	if _, err := tx.NamedExecContext(ctx, `
 		INSERT INTO subscribe (user_id, biz_key, status)
 		VALUES (:user_id, :biz_key, :status)

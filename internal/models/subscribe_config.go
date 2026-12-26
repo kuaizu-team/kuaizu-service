@@ -13,10 +13,11 @@ const (
 
 // SubscribeConfig 订阅消息配置
 type SubscribeConfig struct {
-	ID        int             `db:"id"`
-	UserID    int             `db:"user_id"`
-	BizKey    string          `db:"biz_key"`
-	Status    SubscribeStatus `db:"status"`
-	CreatedAt *time.Time      `db:"created_at"`
-	UpdatedAt *time.Time      `db:"updated_at"`
+	RequestKey string          `db:"-" json:"-"`
+	ID         int             `db:"id"`
+	UserID     int             `db:"user_id"`
+	BizKey     string          `db:"biz_key"`
+	Status     SubscribeStatus `db:"status"`
+	CreatedAt  *time.Time      `db:"created_at"`
+	UpdatedAt  *time.Time      `db:"updated_at"`
 }

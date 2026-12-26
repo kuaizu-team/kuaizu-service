@@ -67,11 +67,17 @@ paths:
         '401': {description: Login required}
     post:
       operationId: createSchedule
+      description: Reuse requestKey when retrying the same creation.
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/ScheduleInput'}
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/ScheduleInput'}
+                - type: object
+                  properties:
+                    requestKey: {$ref: '#/components/schemas/ScheduleRequestKey'}
       responses:
         '200': {$ref: '#/components/responses/Saved'}
         '400': {description: Invalid schedule}
@@ -209,6 +215,7 @@ paths:
             schema:
               type: object
               properties:
+                requestKey: {$ref: '#/components/schemas/ScheduleRequestKey'}
                 kind:
                   type: string
                   enum:
@@ -557,6 +564,11 @@ paths:
           description: Revoked/expired share, missing item or unauthorized viewer
     delete:
       operationId: scheduleJointLeave
+      parameters:
+        - name: action
+          in: query
+          description: Reject a mismatch between the confirmed action and the authenticated role. Omitted by older clients.
+          schema: {type: string, enum: [leave, cancel]}
       description: >-
         Creator cancels all copies; another participant leaves only their own copy. Remaining participants
         receive durable page-local notices. Joint content cannot be changed through ordinary schedule
@@ -679,6 +691,10 @@ components:
               message: {type: string}
               data: {$ref: '#/components/schemas/Schedule'}
   schemas:
+    ScheduleRequestKey:
+      type: string
+      pattern: '^[a-zA-Z0-9-]{16,64}$'
+      description: Per-user request key. Reuse only for retries of the same operation.
     ScheduleInput:
       type: object
       required: [title, date, allDay]

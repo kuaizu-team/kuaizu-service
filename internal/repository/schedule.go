@@ -80,13 +80,31 @@ func (r *ScheduleRepository) List(ctx context.Context, userID int, from, to stri
 	err := r.db.SelectContext(ctx, &items, `SELECT id,title,DATE_FORMAT(schedule_date,'%Y-%m-%d') AS date,all_day,TIME_FORMAT(schedule_time,'%H:%i') AS time,location,notes,DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date,TIME_FORMAT(end_time,'%H:%i') AS end_time,completed,joint_id,(SELECT creator_id FROM schedule_joint j WHERE j.id=user_schedule.joint_id) AS created_by,(SELECT COUNT(*) FROM user_schedule m WHERE m.joint_id=user_schedule.joint_id) AS participant_count FROM user_schedule WHERE user_id=? AND schedule_date<=? AND (schedule_date>=? OR end_date>? OR (end_date=? AND end_time>'00:00:00')) ORDER BY schedule_date,all_day DESC,schedule_time,id LIMIT 2001`, userID, to, from, from, from)
 	return items, err
 }
-func (r *ScheduleRepository) Create(ctx context.Context, userID int, s *models.Schedule) error {
-	res, err := r.db.ExecContext(ctx, `INSERT INTO user_schedule (user_id,title,schedule_date,all_day,schedule_time,location,notes,end_date,end_time,completed) VALUES (?,?,?,?,?,?,?,?,?,?)`, userID, s.Title, s.Date, s.AllDay, s.Time, s.Location, s.Notes, s.EndDate, s.EndTime, s.Completed)
+func (r *ScheduleRepository) Create(ctx context.Context, userID int, s *models.Schedule, key string) (bool, error) {
+	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
+	}
+	defer tx.Rollback()
+	req := scheduleRequest{userID, "create", key}
+	s.ID = 0
+	id, replay, err := req.reserve(ctx, tx, s)
+	if err != nil {
+		return false, err
+	}
+	if replay {
+		err = tx.GetContext(ctx, s, "SELECT "+scheduleSocialColumns+" FROM user_schedule WHERE id=? AND user_id=? AND joint_id IS NULL", id, userID)
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, "INSERT INTO user_schedule (user_id,title,schedule_date,all_day,schedule_time,location,notes,end_date,end_time,completed) VALUES (?,?,?,?,?,?,?,?,?,?)", userID, s.Title, s.Date, s.AllDay, s.Time, s.Location, s.Notes, s.EndDate, s.EndTime, s.Completed)
+	if err != nil {
+		return false, err
 	}
 	s.ID, err = res.LastInsertId()
-	return err
+	if err != nil {
+		return false, err
+	}
+	return true, req.finish(ctx, tx, s.ID)
 }
 func (r *ScheduleRepository) Update(ctx context.Context, userID int, s *models.Schedule, completion *bool) error {
 	// updated_at also changes for real changes. An identical PUT must still succeed.

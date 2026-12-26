@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -37,14 +38,65 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	grant := func(uid int, key string) {
 		check(NewSubscribeConfigRepository(db).UpsertWithHistory(ctx, &models.SubscribeConfig{UserID: uid, BizKey: key, Status: models.SubscribeStatusAccept}, "test", "accept", "client_sync"))
 	}
-	grant(1, ScheduleBooking)
+	// One authorization delivered twice must add only one grant.
+	configs := NewSubscribeConfigRepository(db)
+	config := &models.SubscribeConfig{UserID: 1, BizKey: ScheduleBooking, Status: models.SubscribeStatusAccept, RequestKey: "test-grant-key-01"}
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- configs.UpsertWithHistory(ctx, config, "test", "accept", "client_sync") }()
+	}
+	check(<-results)
+	check(<-results)
+	var histories int
+	check(db.Get(&histories, "SELECT COUNT(*) FROM wx_subscribe_status_history WHERE user_id=1 AND biz_key=?", ScheduleBooking))
+	if histories != 1 {
+		t.Fatalf("unexpected history count %d", histories)
+	}
+	// Use a date outside the subsequent reminder fixture.
+	draft := models.Schedule{Date: "2028-10-01", Title: "同一草稿", AllDay: true}
+	const key = "test-request-0001"
+	created, err := repo.Create(ctx, 1, &draft, key)
+	check(err)
+	original := draft.ID
+	if !created || original == 0 {
+		t.Fatal("missing first create")
+	}
+	created, err = repo.Create(ctx, 1, &draft, key)
+	check(err)
+	if created || original != draft.ID {
+		t.Fatal("create replay changed id")
+	}
+	draft.Title = "另一条日程"
+	if _, err = repo.Create(ctx, 1, &draft, key); !errors.Is(err, ErrScheduleRule) {
+		t.Fatal("different payload accepted", err)
+	}
+	created, err = repo.Create(ctx, 2, &draft, key)
+	check(err)
+	if !created || draft.ID == original {
+		t.Fatal("request not scoped by user")
+	}
+	// A failed write must roll back its key so a corrected request can proceed.
+	if _, err = repo.Share(ctx, 1, "item", "", draft.ID, key); !errors.Is(err, ErrScheduleAccess) {
+		t.Fatal("foreign item share should fail", err)
+	}
+	share, err := repo.Share(ctx, 1, "item", "", original, key)
+	check(err)
+	again, err := repo.Share(ctx, 1, "item", "", original, key)
+	check(err)
+	if again.ID != share.ID || again.Token != share.Token {
+		t.Fatal("duplicate share")
+	}
+	check(repo.Revoke(ctx, 1, share.ID))
+	if _, err = repo.Share(ctx, 1, "item", "", original, key); !errors.Is(err, ErrScheduleAccess) {
+		t.Fatal("revoked link re-created", err)
+	}
 	grant(1, ScheduleReminder)
 	grant(1, ScheduleReminder)
 	grant(2, ScheduleReminder)
 	date, start, end := "2026-12-13", "00:10", "01:00"
 	item := models.Schedule{Title: "见面", Date: date, Time: &start, EndDate: &date, EndTime: &end}
 	for _, kind := range []string{"day", "calendar"} {
-		share, err := repo.Share(ctx, 1, kind, date, 0)
+		share, err := repo.Share(ctx, 1, kind, date, 0, "")
 		check(err)
 		if len(share.Token) != 64 {
 			t.Fatal("missing link")

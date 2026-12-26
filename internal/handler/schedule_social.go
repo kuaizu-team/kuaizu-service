@@ -78,12 +78,16 @@ func (s *Server) scheduleShares(c echo.Context) error {
 		return Success(c, items)
 	}
 	var body struct {
-		Kind string `json:"kind"`
-		Date string `json:"date"`
-		ID   int64  `json:"id"`
+		RequestKey string `json:"requestKey"`
+		Kind       string `json:"kind"`
+		Date       string `json:"date"`
+		ID         int64  `json:"id"`
 	}
 	if err := c.Bind(&body); err != nil {
 		return BadRequest(c, "分享参数错误")
+	}
+	if body.RequestKey != "" && !scheduleRequestKey.MatchString(body.RequestKey) {
+		return BadRequest(c, "请求标识无效")
 	}
 	if body.Kind != "item" && body.Kind != "day" && body.Kind != "calendar" {
 		return BadRequest(c, "无效分享范围")
@@ -94,7 +98,7 @@ func (s *Server) scheduleShares(c echo.Context) error {
 	if body.Kind == "item" && body.ID <= 0 {
 		return BadRequest(c, "无效日程")
 	}
-	share, err := s.scheduleRepo().Share(ctx, uid, body.Kind, body.Date, body.ID)
+	share, err := s.scheduleRepo().Share(ctx, uid, body.Kind, body.Date, body.ID, body.RequestKey)
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
@@ -187,7 +191,7 @@ func (s *Server) scheduleJointCreate(c echo.Context) error {
 	if err := c.Bind(&body); err != nil {
 		return BadRequest(c, "共同日程参数无效")
 	}
-	if !regexp.MustCompile(`^[a-zA-Z0-9-]{16,64}$`).MatchString(body.Key) || len(body.IDs) > 20 {
+	if !scheduleRequestKey.MatchString(body.Key) || len(body.IDs) > 20 {
 		return BadRequest(c, "请求标识或参与人数无效")
 	}
 	if body.Token != "" {
@@ -231,7 +235,7 @@ func (s *Server) scheduleJointLeave(c echo.Context) error {
 	if scheduleSocialID(c) <= 0 {
 		return BadRequest(c, "日程无效")
 	}
-	if err := s.scheduleRepo().LeaveJoint(c.Request().Context(), GetUserID(c), scheduleSocialID(c)); err != nil {
+	if err := s.scheduleRepo().LeaveJoint(c.Request().Context(), GetUserID(c), scheduleSocialID(c), c.QueryParam("action")); err != nil {
 		return scheduleSocialError(c, err)
 	}
 	return SuccessMessage(c, "已退出或取消共同日程")
