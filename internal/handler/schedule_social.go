@@ -53,11 +53,14 @@ var scheduleTokenPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 func (s *Server) schedulePrivacy(c echo.Context) error {
 	uid := GetUserID(c)
 	if c.Request().Method == http.MethodPut {
-		var p models.SchedulePrivacy
-		if err := c.Bind(&p); err != nil {
+		var p struct {
+			TeamDetails    *bool `json:"teamDetails"`
+			MemberContacts *bool `json:"memberContacts"`
+		}
+		if err := c.Bind(&p); err != nil || (p.TeamDetails == nil && p.MemberContacts == nil) {
 			return BadRequest(c, "隐私设置无效")
 		}
-		if err := s.scheduleRepo().SavePrivacy(c.Request().Context(), uid, p); err != nil {
+		if err := s.scheduleRepo().SavePrivacy(c.Request().Context(), uid, p.TeamDetails, p.MemberContacts); err != nil {
 			return scheduleSocialError(c, err)
 		}
 	}

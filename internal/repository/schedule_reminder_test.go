@@ -35,6 +35,22 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	repo := NewScheduleRepository(db)
 	exec := func(q string, args ...any) { t.Helper(); _, err := db.Exec(q, args...); check(err) }
 	exec("INSERT INTO user(id,nickname,user_status) VALUES(1,'甲',0),(2,'乙',0)")
+	// Partial privacy updates must preserve omitted fields, including explicit false.
+	on, off := true, false
+	checkPrivacy := func(details, contacts *bool, expected models.SchedulePrivacy) {
+		t.Helper()
+		check(repo.SavePrivacy(ctx, 1, details, contacts))
+		actual, err := repo.Privacy(ctx, 1)
+		check(err)
+		if actual != expected {
+			t.Fatalf("privacy: got %+v, want %+v", actual, expected)
+		}
+	}
+	checkPrivacy(nil, &on, models.SchedulePrivacy{MemberContacts: true})
+	checkPrivacy(&on, nil, models.SchedulePrivacy{TeamDetails: true, MemberContacts: true})
+	checkPrivacy(nil, &off, models.SchedulePrivacy{TeamDetails: true})
+	checkPrivacy(&off, nil, models.SchedulePrivacy{})
+	checkPrivacy(&on, &off, models.SchedulePrivacy{TeamDetails: true})
 	grant := func(uid int, key string) {
 		check(NewSubscribeConfigRepository(db).UpsertWithHistory(ctx, &models.SubscribeConfig{UserID: uid, BizKey: key, Status: models.SubscribeStatusAccept}, "test", "accept", "client_sync"))
 	}
@@ -53,7 +69,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		t.Fatalf("unexpected history count %d", histories)
 	}
 	// Use a date outside the subsequent reminder fixture.
-	draft := models.Schedule{Date: "2028-10-01", Title: "同一草稿", AllDay: true}
+	draft := models.Schedule{Date: "2028-10-01", Title: "同一草稿", AllDay: true, Notes: "私人备注"}
 	const key = "test-request-0001"
 	created, err := repo.Create(ctx, 1, &draft, key)
 	check(err)
@@ -86,6 +102,21 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if again.ID != share.ID || again.Token != share.Token {
 		t.Fatal("duplicate share")
 	}
+	check(repo.Complete(ctx, 1, original, true))
+	if _, err = repo.Share(ctx, 1, "item", "", original, key); err != nil {
+		t.Fatal("completion changed the shared snapshot", err)
+	}
+	exec("UPDATE user_schedule SET notes='' WHERE id=?", original)
+	if _, err = repo.Share(ctx, 1, "item", "", original, key); !errors.Is(err, ErrScheduleRule) {
+		t.Fatal("stale private notes replayed", err)
+	}
+	fresh, err := repo.Share(ctx, 1, "item", "", original, "new-share-request-key")
+	check(err)
+	_, visible, err := repo.ViewShare(ctx, fresh.Token, draft.Date)
+	check(err)
+	if fresh.Token == share.Token || len(visible) != 1 || visible[0].Notes != "" {
+		t.Fatal("fresh share exposed old notes")
+	}
 	check(repo.Revoke(ctx, 1, share.ID))
 	if _, err = repo.Share(ctx, 1, "item", "", original, key); !errors.Is(err, ErrScheduleAccess) {
 		t.Fatal("revoked link re-created", err)
@@ -108,6 +139,11 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		}
 		if kind == "calendar" && !result.Existing {
 			t.Fatal("duplicate joint")
+		}
+		edited := item
+		edited.Title = "改期"
+		if _, err = repo.CreateJoint(ctx, 2, 0, share.Token, "same-request-key", nil, edited, true); !errors.Is(err, ErrScheduleRule) {
+			t.Fatal("changed joint draft accepted", err)
 		}
 	}
 	counts, err := repo.ReminderCounts(ctx, 1)

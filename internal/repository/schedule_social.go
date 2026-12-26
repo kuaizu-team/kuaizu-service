@@ -27,9 +27,32 @@ func (r *ScheduleRepository) Privacy(ctx context.Context, uid int) (models.Sched
 	}
 	return p, err
 }
-func (r *ScheduleRepository) SavePrivacy(ctx context.Context, uid int, p models.SchedulePrivacy) error {
-	_, err := r.db.ExecContext(ctx, `INSERT INTO schedule_privacy(user_id,team_details,member_contacts) VALUES(?,?,?) ON DUPLICATE KEY UPDATE team_details=VALUES(team_details),member_contacts=VALUES(member_contacts)`, uid, p.TeamDetails, p.MemberContacts)
+func (r *ScheduleRepository) SavePrivacy(ctx context.Context, uid int, details, contacts *bool) error {
+	// An omitted switch defaults to private on insert and stays unchanged on update.
+	_, err := r.db.ExecContext(ctx, `INSERT INTO schedule_privacy(user_id,team_details,member_contacts)
+		VALUES(?,COALESCE(?,0),COALESCE(?,0)) ON DUPLICATE KEY UPDATE
+		team_details=COALESCE(?,team_details),member_contacts=COALESCE(?,member_contacts)`, uid, details, contacts, details, contacts)
 	return err
+}
+
+// Only compare content shared by all copies. Completion and membership are private.
+func scheduleSnapshot(item models.Schedule) string {
+	item.JointID = nil
+	item.CreatedBy = nil
+	item.ParticipantCount = 0
+	item.Completed = false
+	item.ID = 0
+	payload, _ := json.Marshal(item)
+	return string(payload)
+}
+
+func savedScheduleSnapshot(ctx context.Context, tx *sqlx.Tx, uid int, id int64) (string, error) {
+	var item models.Schedule
+	err := tx.GetContext(ctx, &item, `SELECT `+scheduleSocialColumns+` FROM user_schedule WHERE id=? AND user_id=? FOR SHARE`, id, uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrScheduleAccess
+	}
+	return scheduleSnapshot(item), err
 }
 func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date string, id int64, key string) (models.ScheduleShare, error) {
 	share := models.ScheduleShare{OwnerID: uid, Kind: kind, Date: date, Payload: "{}"}
@@ -47,9 +70,18 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 		return share, err
 	}
 	if replay {
-		err = tx.GetContext(ctx, &share, "SELECT id,token,owner_id,kind,share_date FROM schedule_share WHERE id=? AND owner_id=? AND revoked=0 AND expires_at>NOW() FOR SHARE", previous, uid)
+		err = tx.GetContext(ctx, &share, "SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE id=? AND owner_id=? AND revoked=0 AND expires_at>NOW() FOR SHARE", previous, uid)
 		if errors.Is(err, sql.ErrNoRows) {
 			return share, ErrScheduleAccess
+		}
+		if err == nil && kind == "item" {
+			current, e := savedScheduleSnapshot(ctx, tx, uid, id)
+			if e != nil {
+				return share, e
+			}
+			if current != share.Payload {
+				return share, fmt.Errorf("%w: 日程内容已变化，请重新分享", ErrScheduleRule)
+			}
 		}
 		return share, err
 	}
@@ -61,18 +93,10 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 		return share, fmt.Errorf("%w: 最多保留100条有效分享，请先撤销旧链接", ErrScheduleRule)
 	}
 	if kind == "item" {
-		var item models.Schedule
-		if err := tx.GetContext(ctx, &item, `SELECT `+scheduleSocialColumns+` FROM user_schedule WHERE id=? AND user_id=?`, id, uid); err != nil {
-			return share, ErrScheduleAccess
+		share.Payload, err = savedScheduleSnapshot(ctx, tx, uid, id)
+		if err != nil {
+			return share, err
 		}
-		// Share an independent snapshot, never membership or contact access.
-		item.JointID = nil
-		item.CreatedBy = nil
-		item.ParticipantCount = 0
-		item.Completed = false
-		item.ID = 0
-		payload, _ := json.Marshal(item)
-		share.Payload = string(payload)
 	}
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
@@ -380,6 +404,24 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 	}
 	err = tx.GetContext(ctx, &result.ID, `SELECT id FROM schedule_joint WHERE creator_id=? AND request_key=?`, uid, key)
 	if err == nil {
+		// A timeout may leave the draft editable after the original transaction committed.
+		var copies []struct {
+			UserID int `db:"user_id"`
+			models.Schedule
+		}
+		if err := tx.SelectContext(ctx, &copies, `SELECT user_id,`+scheduleSocialColumns+` FROM user_schedule WHERE joint_id=? ORDER BY user_id`, result.ID); err != nil {
+			return result, err
+		}
+		mismatch := fmt.Errorf("%w: 原共同日程已创建，内容或参与人已变化，本次修改未保存，请核对原日程", ErrScheduleRule)
+		if len(copies) != len(ids) {
+			return result, mismatch
+		}
+		expected := scheduleSnapshot(item)
+		for i, copy := range copies {
+			if copy.UserID != ids[i] || scheduleSnapshot(copy.Schedule) != expected {
+				return result, mismatch
+			}
+		}
 		result.Existing = true
 		return result, nil
 	}

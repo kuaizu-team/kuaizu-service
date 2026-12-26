@@ -74,7 +74,7 @@ func TestSharedCopyConflictNeverWritesWithoutAcknowledgement(t *testing.T) {
 	}
 }
 func TestJointCreateAtomicNotificationsAndIdempotence(t *testing.T) {
-	for _, mode := range []string{"success", "partial failure", "retry", "conflict"} {
+	for _, mode := range []string{"success", "partial failure", "retry", "changed draft", "changed participants", "conflict"} {
 		t.Run(mode, func(t *testing.T) {
 			r, m := socialMock(t)
 			ctx := context.Background()
@@ -83,8 +83,18 @@ func TestJointCreateAtomicNotificationsAndIdempotence(t *testing.T) {
 			socialLock(m, 7, 8)
 			m.ExpectQuery("SELECT .* FROM schedule_share .*FOR UPDATE").WithArgs("token").WillReturnRows(socialShareRows("calendar", 8, "{}"))
 			lookup := m.ExpectQuery("SELECT id FROM schedule_joint WHERE creator_id=.*request_key=").WithArgs(7, "stable-request-key")
-			if mode == "retry" {
+			changed := mode == "changed draft" || mode == "changed participants"
+			if mode == "retry" || changed {
 				lookup.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
+				rows := sqlmock.NewRows([]string{"user_id", "id", "title", "date", "all_day", "time", "end_date", "end_time", "completed", "location", "notes", "joint_id"})
+				partner := 8
+				if mode == "changed participants" {
+					partner = 9
+				}
+				for _, id := range []int{7, partner} {
+					rows.AddRow(id, id+10, "见面", "2026-11-17", false, "09:00", "2026-11-17", "10:00", id == 8, "", "", 42)
+				}
+				m.ExpectQuery("SELECT user_id,.* FROM user_schedule WHERE joint_id=").WithArgs(int64(42)).WillReturnRows(rows)
 				m.ExpectRollback()
 			} else {
 				lookup.WillReturnError(sql.ErrNoRows)
@@ -108,8 +118,16 @@ func TestJointCreateAtomicNotificationsAndIdempotence(t *testing.T) {
 					}
 				}
 			}
-			result, err := r.CreateJoint(ctx, 7, 0, "token", "stable-request-key", []int{999}, socialItem(), false)
-			if mode == "partial failure" {
+			item := socialItem()
+			if mode == "changed draft" {
+				item.Location = "新地点"
+			}
+			result, err := r.CreateJoint(ctx, 7, 0, "token", "stable-request-key", []int{999}, item, false)
+			if changed {
+				if !errors.Is(err, ErrScheduleRule) || result.Existing {
+					t.Fatal("different request treated as saved", result, err)
+				}
+			} else if mode == "partial failure" {
 				if err == nil {
 					t.Fatal("partial commit")
 				}

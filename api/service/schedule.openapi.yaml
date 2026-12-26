@@ -150,13 +150,18 @@ paths:
           description: Revoked/expired share, missing item or unauthorized viewer
     put:
       operationId: schedulePrivacyPut
-      description: Authenticated schedule social operation; requires 20261117_schedule_social.sql.
+      description: Update only the supplied switches. Omitted switches stay unchanged and default to private for new users.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SchedulePrivacy'
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                teamDetails: {type: boolean}
+                memberContacts: {type: boolean}
       responses:
         '200':
           description: Standard code/message/data envelope
@@ -208,6 +213,7 @@ paths:
       description: >-
         Creates a revocable, 7-day random bearer link after explicit user sharing. Maximum 100 active links.
         Item is an immutable snapshot; joint snapshots do not grant membership or contacts. Calendar views mask joint content.
+        Retrying a key after the saved item changes returns 400. Confirm a fresh share with a new key.
       requestBody:
         required: true
         content:
@@ -476,7 +482,7 @@ paths:
         Provide a calendar/day token OR projectId with selected userIds. Token derives exactly viewer + owner;
         team selection must include creator. 2-20 participants, 50 creations per day. Copies and page-local
         notifications commit atomically; completion is per user. needsConfirmation=true means no write; explicit
-        acknowledgement allows conflicts. requestKey makes retries idempotent.
+        acknowledgement allows conflicts. Reusing a requestKey with different content or participants returns 400.
       requestBody:
         required: true
         content:
