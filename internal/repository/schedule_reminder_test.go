@@ -46,11 +46,35 @@ func TestScheduleReminderMySQL(t *testing.T) {
 			t.Fatalf("privacy: got %+v, want %+v", actual, expected)
 		}
 	}
-	checkPrivacy(nil, &on, models.SchedulePrivacy{MemberContacts: true})
+	defaults, err := repo.Privacy(ctx, 1)
+	check(err)
+	if !defaults.TeamDetails || !defaults.MemberContacts {
+		t.Fatal("missing privacy defaults")
+	}
+	checkPrivacy(nil, &on, models.SchedulePrivacy{TeamDetails: true, MemberContacts: true})
 	checkPrivacy(&on, nil, models.SchedulePrivacy{TeamDetails: true, MemberContacts: true})
 	checkPrivacy(nil, &off, models.SchedulePrivacy{TeamDetails: true})
 	checkPrivacy(&off, nil, models.SchedulePrivacy{})
 	checkPrivacy(&on, &off, models.SchedulePrivacy{TeamDetails: true})
+	if _, err := repo.Share(ctx, 1, "day", "2026-12-13", 0, "", true); !errors.Is(err, ErrScheduleRule) {
+		t.Fatal("permanent day link accepted", err)
+	}
+	const calendarKey = "permanent-calendar-key"
+	link, err := repo.Share(ctx, 1, "calendar", "", 0, calendarKey, true)
+	check(err)
+	replay, err := repo.Share(ctx, 1, "calendar", "", 0, calendarKey, true)
+	check(err)
+	list, err := repo.Shares(ctx, 1)
+	check(err)
+	if len(list) != 1 || !list[0].Permanent || len(list[0].CreatedAt) != 19 || replay.Token != link.Token || !replay.Permanent {
+		t.Fatal("permanent link metadata or replay failed")
+	}
+	_, _, err = repo.ViewShare(ctx, link.Token, "2026-12-14")
+	check(err)
+	check(repo.Revoke(ctx, 1, link.ID))
+	if _, _, err = repo.ViewShare(ctx, link.Token, "2026-12-14"); !errors.Is(err, ErrScheduleAccess) {
+		t.Fatal("revoked link accessible", err)
+	}
 	grant := func(uid int, key string) {
 		check(NewSubscribeConfigRepository(db).UpsertWithHistory(ctx, &models.SubscribeConfig{UserID: uid, BizKey: key, Status: models.SubscribeStatusAccept}, "test", "accept", "client_sync"))
 	}
@@ -91,26 +115,43 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if !created || draft.ID == original {
 		t.Fatal("request not scoped by user")
 	}
+	// Search spans dates, treats wildcard characters literally and stays private.
+	exec("INSERT INTO user_schedule(user_id,title,schedule_date,all_day,location,notes) VALUES(1,'课%_','2024-01-01',1,'',''),(1,'讨论','2029-05-10',1,'课%_',''),(2,'课%_','2027-01-01',1,'',''),(1,'课程','2028-03-01',1,'','')")
+	matches, err := repo.Search(ctx, 1, "课%_", 0)
+	check(err)
+	if len(matches) != 2 || matches[0].Date != "2029-05-10" || matches[1].Date != "2024-01-01" {
+		t.Fatal("unexpected cross-date search")
+	}
+	next, err := repo.Search(ctx, 1, "课%_", matches[0].ID)
+	check(err)
+	if len(next) != 1 || next[0].ID != matches[1].ID {
+		t.Fatal("incorrect search cursor")
+	}
+	matches, err = repo.Search(ctx, 1, "私人备注", 0)
+	check(err)
+	if len(matches) != 1 || matches[0].ID != original {
+		t.Fatal("notes search returned wrong owner")
+	}
 	// A failed write must roll back its key so a corrected request can proceed.
-	if _, err = repo.Share(ctx, 1, "item", "", draft.ID, key); !errors.Is(err, ErrScheduleAccess) {
+	if _, err = repo.Share(ctx, 1, "item", "", draft.ID, key, false); !errors.Is(err, ErrScheduleAccess) {
 		t.Fatal("foreign item share should fail", err)
 	}
-	share, err := repo.Share(ctx, 1, "item", "", original, key)
+	share, err := repo.Share(ctx, 1, "item", "", original, key, false)
 	check(err)
-	again, err := repo.Share(ctx, 1, "item", "", original, key)
+	again, err := repo.Share(ctx, 1, "item", "", original, key, false)
 	check(err)
 	if again.ID != share.ID || again.Token != share.Token {
 		t.Fatal("duplicate share")
 	}
 	check(repo.Complete(ctx, 1, original, true))
-	if _, err = repo.Share(ctx, 1, "item", "", original, key); err != nil {
+	if _, err = repo.Share(ctx, 1, "item", "", original, key, false); err != nil {
 		t.Fatal("completion changed the shared snapshot", err)
 	}
 	exec("UPDATE user_schedule SET notes='' WHERE id=?", original)
-	if _, err = repo.Share(ctx, 1, "item", "", original, key); !errors.Is(err, ErrScheduleRule) {
+	if _, err = repo.Share(ctx, 1, "item", "", original, key, false); !errors.Is(err, ErrScheduleRule) {
 		t.Fatal("stale private notes replayed", err)
 	}
-	fresh, err := repo.Share(ctx, 1, "item", "", original, "new-share-request-key")
+	fresh, err := repo.Share(ctx, 1, "item", "", original, "new-share-request-key", false)
 	check(err)
 	_, visible, err := repo.ViewShare(ctx, fresh.Token, draft.Date)
 	check(err)
@@ -118,7 +159,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		t.Fatal("fresh share exposed old notes")
 	}
 	check(repo.Revoke(ctx, 1, share.ID))
-	if _, err = repo.Share(ctx, 1, "item", "", original, key); !errors.Is(err, ErrScheduleAccess) {
+	if _, err = repo.Share(ctx, 1, "item", "", original, key, false); !errors.Is(err, ErrScheduleAccess) {
 		t.Fatal("revoked link re-created", err)
 	}
 	grant(1, ScheduleReminder)
@@ -127,7 +168,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	date, start, end := "2026-12-13", "00:10", "01:00"
 	item := models.Schedule{Title: "见面", Date: date, Time: &start, EndDate: &date, EndTime: &end}
 	for _, kind := range []string{"day", "calendar"} {
-		share, err := repo.Share(ctx, 1, kind, date, 0, "")
+		share, err := repo.Share(ctx, 1, kind, date, 0, "", false)
 		check(err)
 		if len(share.Token) != 64 {
 			t.Fatal("missing link")

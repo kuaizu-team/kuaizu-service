@@ -163,7 +163,7 @@ func TestScheduleTeamAuthorizationAndBusyRedaction(t *testing.T) {
 	}
 	allowed(7, true)
 	allowed(8, true)
-	m.ExpectQuery("SELECT team_details,member_contacts").WithArgs(8).WillReturnError(sql.ErrNoRows)
+	m.ExpectQuery("SELECT team_details,member_contacts").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"team_details", "member_contacts"}).AddRow(false, false))
 	m.ExpectQuery("SELECT .* FROM user_schedule WHERE user_id=").WithArgs(8, "2026-11-17", "2026-11-17", "2026-11-17", "2026-11-17").WillReturnRows(sqlmock.NewRows([]string{"id", "title", "date", "all_day", "time", "location", "notes", "completed", "joint_id", "created_by", "participant_count"}).AddRow(9, "隐私标题", "2026-11-17", false, "09:00", "隐私地址", "隐私备注", true, 42, 8, 3))
 	busy, err := r.TeamBusy(ctx, 7, 3, []int{8}, "2026-11-17")
 	if err != nil {
@@ -283,9 +283,9 @@ func TestJointSnapshotShareDoesNotGrantParticipation(t *testing.T) {
 	socialLock(m, 7)
 	m.ExpectQuery("SELECT COUNT.* FROM schedule_share WHERE owner_id=.*revoked=0").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 	m.ExpectQuery("SELECT .* FROM user_schedule WHERE id=.*user_id=").WithArgs(int64(12), 7).WillReturnRows(sqlmock.NewRows([]string{"id", "title", "date", "all_day", "time", "end_date", "end_time", "completed", "location", "notes", "joint_id"}).AddRow(12, "共同安排", "2026-11-17", false, "09:00", "2026-11-17", "10:00", true, "教室", "已同意分享的备注", 42))
-	m.ExpectExec("INSERT INTO schedule_share").WithArgs(sqlmock.AnyArg(), 7, "item", "", scheduleSnapshotMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
+	m.ExpectExec("INSERT INTO schedule_share").WithArgs(sqlmock.AnyArg(), 7, "item", "", scheduleSnapshotMatcher{}, false).WillReturnResult(sqlmock.NewResult(1, 1))
 	m.ExpectCommit()
-	share, err := r.Share(context.Background(), 7, "item", "", 12, "")
+	share, err := r.Share(context.Background(), 7, "item", "", 12, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

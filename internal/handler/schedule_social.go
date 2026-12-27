@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"github.com/kuaizu-team/kuaizu-service/internal/models"
 	"github.com/kuaizu-team/kuaizu-service/internal/repository"
+	"github.com/kuaizu-team/kuaizu-service/internal/wechat"
 	"github.com/labstack/echo/v4"
 	"net/http"
 	"regexp"
@@ -83,6 +85,7 @@ func (s *Server) scheduleShares(c echo.Context) error {
 	var body struct {
 		RequestKey string `json:"requestKey"`
 		Kind       string `json:"kind"`
+		Permanent  bool   `json:"permanent"`
 		Date       string `json:"date"`
 		ID         int64  `json:"id"`
 	}
@@ -101,11 +104,32 @@ func (s *Server) scheduleShares(c echo.Context) error {
 	if body.Kind == "item" && body.ID <= 0 {
 		return BadRequest(c, "无效日程")
 	}
-	share, err := s.scheduleRepo().Share(ctx, uid, body.Kind, body.Date, body.ID, body.RequestKey)
+	share, err := s.scheduleRepo().Share(ctx, uid, body.Kind, body.Date, body.ID, body.RequestKey, body.Permanent)
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
+	s.attachScheduleLink(ctx, &share)
 	return Success(c, share)
+}
+
+// A WeChat outage must not invalidate the native share card.
+func (s *Server) attachScheduleLink(ctx context.Context, share *models.ScheduleShare) {
+	if s.svc == nil || s.svc.ScheduleLink == nil || share.Token == "" {
+		return
+	}
+	days := 7
+	if share.Permanent {
+		days = 30
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	link, err := s.svc.ScheduleLink.GenerateURLLink(ctx, wechat.URLLinkRequest{
+		Path: "pages/schedule/schedule", Query: "share=" + share.Token,
+		ExpireType: 1, ExpireInterval: days, EnvVersion: "release",
+	})
+	if err == nil {
+		share.URLLink = link
+	}
 }
 func (s *Server) scheduleRevoke(c echo.Context) error {
 	if scheduleSocialID(c) <= 0 {

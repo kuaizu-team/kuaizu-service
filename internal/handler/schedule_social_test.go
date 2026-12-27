@@ -1,6 +1,11 @@
 package handler
 
 import (
+	"context"
+	"errors"
+	"github.com/kuaizu-team/kuaizu-service/internal/models"
+	"github.com/kuaizu-team/kuaizu-service/internal/service"
+	"github.com/kuaizu-team/kuaizu-service/internal/wechat"
 	"github.com/labstack/echo/v4"
 	"net/http"
 	"net/http/httptest"
@@ -46,5 +51,34 @@ func TestScheduleSocialRejectsInvalidInputBeforeDatabase(t *testing.T) {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+type scheduleLinkStub struct {
+	request wechat.URLLinkRequest
+	err     error
+}
+
+func (g *scheduleLinkStub) GenerateURLLink(_ context.Context, r wechat.URLLinkRequest) (string, error) {
+	g.request = r
+	return "https://wxaurl.cn/example", g.err
+}
+
+func TestScheduleShareLink(t *testing.T) {
+	g := &scheduleLinkStub{}
+	s := &Server{svc: &service.Services{ScheduleLink: g}}
+	for permanent, days := range map[bool]int{false: 7, true: 30} {
+		share := models.ScheduleShare{Token: "chosen", Permanent: permanent}
+		s.attachScheduleLink(context.Background(), &share)
+		r := g.request
+		if r.Path != "pages/schedule/schedule" || r.Query != "share=chosen" || r.ExpireType != 1 || r.ExpireInterval != days || r.EnvVersion != "release" || share.URLLink != "https://wxaurl.cn/example" {
+			t.Fatalf("unexpected schedule link: %+v", r)
+		}
+	}
+	g.err = errors.New("offline")
+	share := models.ScheduleShare{Token: "native"}
+	s.attachScheduleLink(context.Background(), &share)
+	if share.URLLink != "" || share.Token != "native" {
+		t.Fatal("native share should survive a URL Link failure")
 	}
 }

@@ -48,12 +48,14 @@ paths:
     get:
       operationId: listSchedules
       parameters:
-        - {name: from, in: query, required: true, schema: {type: string, format: date}}
-        - {name: to, in: query, required: true, schema: {type: string, format: date}}
-      description: Includes items overlapping the inclusive date range (midnight end is exclusive). Requires 20261114_schedule_duration_completion.sql. Maximum 93 days apart. More than 2000 results returns 400; callers must narrow the range.
+        - {name: from, in: query, schema: {type: string, format: date}}
+        - {name: to, in: query, schema: {type: string, format: date}}
+        - {name: keyword, in: query, schema: {type: string, minLength: 1, maxLength: 100}}
+        - {name: beforeId, in: query, schema: {type: integer, format: int64, minimum: 1}}
+      description: Supply either keyword or both from and to. Keyword searches the current user's titles, locations and notes across all dates by literal substring, newest ID first. Returns up to 50 matches per page. Use the last ID as exclusive beforeId for the next page. Date mode includes items overlapping the inclusive date range (midnight end is exclusive). Requires 20261114_schedule_duration_completion.sql. Maximum 93 days apart. More than 2000 results returns 400; callers must narrow the range.
       responses:
         '200':
-          description: Current user's schedules, ordered by date, all-day first, then time and ID.
+          description: Current user's schedules. Date mode orders by date, all-day first, time and ID.
           content:
             application/json:
               schema:
@@ -63,7 +65,7 @@ paths:
                   code: {type: integer}
                   message: {type: string}
                   data: {type: array, items: {$ref: '#/components/schemas/Schedule'}}
-        '400': {description: Invalid range or too many items}
+        '400': {description: Invalid search or range or too many items}
         '401': {description: Login required}
     post:
       operationId: createSchedule
@@ -150,7 +152,7 @@ paths:
           description: Revoked/expired share, missing item or unauthorized viewer
     put:
       operationId: schedulePrivacyPut
-      description: Update only the supplied switches. Omitted switches stay unchanged and default to private for new users.
+      description: Update only the supplied switches. Omitted switches stay unchanged and default to enabled for users without settings.
       requestBody:
         required: true
         content:
@@ -211,7 +213,7 @@ paths:
     post:
       operationId: scheduleShareCreate
       description: >-
-        Creates a revocable, 7-day random bearer link after explicit user sharing. Maximum 100 active links.
+        Creates a revocable, random bearer link valid for 7 days by default. Only calendar links may be permanent. Maximum 100 active links.
         Item is an immutable snapshot; joint snapshots do not grant membership or contacts. Calendar views mask joint content.
         Retrying a key after the saved item changes returns 400. Confirm a fresh share with a new key.
       requestBody:
@@ -228,6 +230,7 @@ paths:
                     - item
                     - day
                     - calendar
+                permanent: {type: boolean, default: false, description: Only valid for calendar when true}
                 date:
                   type: string
                   format: date
@@ -435,8 +438,8 @@ paths:
     get:
       operationId: scheduleTeamBusy
       description: >-
-        Requires current project creator/member status for viewer and every selected user. Defaults to busy-only
-        (title/location/notes/IDs/completion redacted). Details require target opt-in.
+        Requires current project creator/member status for viewer and every selected user. Details are visible by default.
+        Disabling teamDetails limits other members to busy times.
       responses:
         '200':
           description: Standard code/message/data envelope
@@ -544,8 +547,7 @@ paths:
     get:
       operationId: scheduleJointPeople
       description: >-
-        Only current participants may see people. Contact fields are returned only for people who explicitly
-        enabled memberContacts. Existing public profile routes and contact policies are not modified.
+        Only current participants may see people. Contact fields are returned when memberContacts is enabled (default). Existing public profile routes and contact policies are not modified.
       responses:
         '200':
           description: Standard code/message/data envelope
@@ -730,11 +732,14 @@ components:
     SchedulePrivacy:
       type: object
       properties:
-        teamDetails: {type: boolean, default: false}
-        memberContacts: {type: boolean, default: false}
+        teamDetails: {type: boolean, default: true}
+        memberContacts: {type: boolean, default: true}
     ScheduleShare:
       type: object
       properties:
+        permanent: {type: boolean}
+        urlLink: {type: string, format: uri, description: "Optional WeChat HTTPS link on creation. Valid for 7 days, or 30 days for a permanent native share."}
+        createdAt: {type: string, description: "Link list creation time (YYYY-MM-DD HH:mm:ss)"}
         id: {type: integer, format: int64}
         token: {type: string}
         ownerId: {type: integer}

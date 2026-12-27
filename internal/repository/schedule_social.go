@@ -23,14 +23,14 @@ func (r *ScheduleRepository) Privacy(ctx context.Context, uid int) (models.Sched
 	var p models.SchedulePrivacy
 	err := r.db.GetContext(ctx, &p, `SELECT team_details,member_contacts FROM schedule_privacy WHERE user_id=?`, uid)
 	if err == sql.ErrNoRows {
-		err = nil
+		return models.SchedulePrivacy{TeamDetails: true, MemberContacts: true}, nil
 	}
 	return p, err
 }
 func (r *ScheduleRepository) SavePrivacy(ctx context.Context, uid int, details, contacts *bool) error {
-	// An omitted switch defaults to private on insert and stays unchanged on update.
+	// An omitted switch defaults to enabled on insert and stays unchanged on update.
 	_, err := r.db.ExecContext(ctx, `INSERT INTO schedule_privacy(user_id,team_details,member_contacts)
-		VALUES(?,COALESCE(?,0),COALESCE(?,0)) ON DUPLICATE KEY UPDATE
+		VALUES(?,COALESCE(?,1),COALESCE(?,1)) ON DUPLICATE KEY UPDATE
 		team_details=COALESCE(?,team_details),member_contacts=COALESCE(?,member_contacts)`, uid, details, contacts, details, contacts)
 	return err
 }
@@ -54,8 +54,11 @@ func savedScheduleSnapshot(ctx context.Context, tx *sqlx.Tx, uid int, id int64) 
 	}
 	return scheduleSnapshot(item), err
 }
-func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date string, id int64, key string) (models.ScheduleShare, error) {
-	share := models.ScheduleShare{OwnerID: uid, Kind: kind, Date: date, Payload: "{}"}
+func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date string, id int64, key string, permanent bool) (models.ScheduleShare, error) {
+	if permanent && kind != "calendar" {
+		return models.ScheduleShare{}, fmt.Errorf("%w: 仅全部日程支持永远有效", ErrScheduleRule)
+	}
+	share := models.ScheduleShare{Permanent: permanent, OwnerID: uid, Kind: kind, Date: date, Payload: "{}"}
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return share, err
@@ -65,12 +68,16 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 		return share, err
 	}
 	req := scheduleRequest{uid, "share", key}
-	previous, replay, err := req.reserve(ctx, tx, []any{kind, date, id})
+	params := []any{kind, date, id}
+	if permanent {
+		params = append(params, permanent)
+	}
+	previous, replay, err := req.reserve(ctx, tx, params)
 	if err != nil {
 		return share, err
 	}
 	if replay {
-		err = tx.GetContext(ctx, &share, "SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE id=? AND owner_id=? AND revoked=0 AND expires_at>NOW() FOR SHARE", previous, uid)
+		err = tx.GetContext(ctx, &share, "SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE id=? AND owner_id=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL) FOR SHARE", previous, uid)
 		if errors.Is(err, sql.ErrNoRows) {
 			return share, ErrScheduleAccess
 		}
@@ -86,7 +93,7 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 		return share, err
 	}
 	var count int
-	if err = tx.GetContext(ctx, &count, `SELECT COUNT(*) FROM schedule_share WHERE owner_id=? AND revoked=0 AND expires_at>NOW()`, uid); err != nil {
+	if err = tx.GetContext(ctx, &count, `SELECT COUNT(*) FROM schedule_share WHERE owner_id=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL)`, uid); err != nil {
 		return share, err
 	}
 	if count >= 100 {
@@ -103,7 +110,7 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 		return share, err
 	}
 	share.Token = hex.EncodeToString(bytes)
-	res, err := tx.ExecContext(ctx, `INSERT INTO schedule_share(token,owner_id,kind,share_date,payload,expires_at) VALUES(?,?,?,?,?,DATE_ADD(NOW(),INTERVAL 7 DAY))`, share.Token, uid, kind, date, share.Payload)
+	res, err := tx.ExecContext(ctx, `INSERT INTO schedule_share(token,owner_id,kind,share_date,payload,expires_at) VALUES(?,?,?,?,?,IF(?,NULL,DATE_ADD(NOW(),INTERVAL 7 DAY)))`, share.Token, uid, kind, date, share.Payload, permanent)
 	if err == nil {
 		share.ID, err = res.LastInsertId()
 	}
@@ -114,7 +121,7 @@ func (r *ScheduleRepository) Share(ctx context.Context, uid int, kind, date stri
 }
 func (r *ScheduleRepository) Shares(ctx context.Context, uid int) ([]models.ScheduleShare, error) {
 	items := []models.ScheduleShare{}
-	err := r.db.SelectContext(ctx, &items, `SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE owner_id=? AND revoked=0 AND expires_at>NOW() ORDER BY id DESC LIMIT 100`, uid)
+	err := r.db.SelectContext(ctx, &items, `SELECT id,token,owner_id,kind,share_date,expires_at IS NULL AS permanent,DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s') AS created_at FROM schedule_share WHERE owner_id=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL) ORDER BY id DESC LIMIT 100`, uid)
 	return items, err
 }
 func (r *ScheduleRepository) Revoke(ctx context.Context, uid int, id int64) error {
@@ -123,7 +130,7 @@ func (r *ScheduleRepository) Revoke(ctx context.Context, uid int, id int64) erro
 }
 func scheduleShare(ctx context.Context, db sqlx.ExtContext, token string, lock bool) (models.ScheduleShare, error) {
 	var s models.ScheduleShare
-	query := `SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE token=? AND revoked=0 AND expires_at>NOW()`
+	query := `SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE token=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL)`
 	if lock {
 		query += ` FOR UPDATE`
 	}
@@ -478,7 +485,7 @@ func (r *ScheduleRepository) JointPeople(ctx context.Context, uid int, jid int64
 		return nil, ErrScheduleAccess
 	}
 	people := []models.SchedulePerson{}
-	err = r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,COALESCE((SELECT id FROM talent_profile WHERE user_id=u.id LIMIT 1),0) AS profile_id,CASE WHEN p.member_contacts=1 THEN COALESCE(u.phone,'') ELSE '' END AS phone,CASE WHEN p.member_contacts=1 THEN COALESCE(u.wechat_id,'') ELSE '' END AS wechat,CASE WHEN p.member_contacts=1 THEN COALESCE(u.email,'') ELSE '' END AS email FROM user_schedule s JOIN `user` u ON u.id=s.user_id LEFT JOIN schedule_privacy p ON p.user_id=u.id WHERE s.joint_id=? ORDER BY u.id", jid)
+	err = r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,COALESCE((SELECT id FROM talent_profile WHERE user_id=u.id LIMIT 1),0) AS profile_id,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.phone,'') ELSE '' END AS phone,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.wechat_id,'') ELSE '' END AS wechat,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.email,'') ELSE '' END AS email FROM user_schedule s JOIN `user` u ON u.id=s.user_id LEFT JOIN schedule_privacy p ON p.user_id=u.id WHERE s.joint_id=? ORDER BY u.id", jid)
 	return people, err
 }
 

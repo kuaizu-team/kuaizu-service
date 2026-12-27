@@ -15,12 +15,15 @@ type SchedulePerson struct {
 	Email     string `db:"email" json:"email,omitempty"`
 }
 type ScheduleShare struct {
-	ID      int64  `db:"id" json:"id"`
-	Token   string `db:"token" json:"token"`
-	OwnerID int    `db:"owner_id" json:"ownerId"`
-	Kind    string `db:"kind" json:"kind"`
-	Date    string `db:"share_date" json:"date"`
-	Payload string `db:"payload" json:"-"`
+	URLLink   string `db:"-" json:"urlLink,omitempty"`
+	Permanent bool   `db:"permanent" json:"permanent"`
+	CreatedAt string `db:"created_at" json:"createdAt,omitempty"`
+	ID        int64  `db:"id" json:"id"`
+	Token     string `db:"token" json:"token"`
+	OwnerID   int    `db:"owner_id" json:"ownerId"`
+	Kind      string `db:"kind" json:"kind"`
+	Date      string `db:"share_date" json:"date"`
+	Payload   string `db:"payload" json:"-"`
 }
 type ScheduleNotice struct {
 	ID      int64  `db:"id" json:"id"`

@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var scheduleRequestKey = regexp.MustCompile("^[a-zA-Z0-9-]{16,64}$")
@@ -57,6 +59,25 @@ func (s *Server) scheduleRepo() *repository.ScheduleRepository {
 }
 func (s *Server) listSchedules(c echo.Context) error {
 	from, to := c.QueryParam("from"), c.QueryParam("to")
+	if c.QueryParams().Has("keyword") {
+		keyword := strings.TrimSpace(c.QueryParam("keyword"))
+		if keyword == "" || utf8.RuneCountInString(keyword) > 100 || from != "" || to != "" {
+			return BadRequest(c, "请单独输入 1 至 100 个字的搜索关键词")
+		}
+		var beforeID int64
+		if raw := c.QueryParam("beforeId"); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				return BadRequest(c, "无效的日程分页参数")
+			}
+			beforeID = id
+		}
+		items, err := s.scheduleRepo().Search(c.Request().Context(), GetUserID(c), keyword, beforeID)
+		if err != nil {
+			return InternalError(c, "日程搜索失败，请稍后重试")
+		}
+		return Success(c, items)
+	}
 	a, e1 := time.Parse("2006-01-02", from)
 	b, e2 := time.Parse("2006-01-02", to)
 	if e1 != nil || e2 != nil || b.Before(a) || b.Sub(a) > 93*24*time.Hour {

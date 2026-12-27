@@ -80,6 +80,17 @@ func (r *ScheduleRepository) List(ctx context.Context, userID int, from, to stri
 	err := r.db.SelectContext(ctx, &items, `SELECT id,title,DATE_FORMAT(schedule_date,'%Y-%m-%d') AS date,all_day,TIME_FORMAT(schedule_time,'%H:%i') AS time,location,notes,DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date,TIME_FORMAT(end_time,'%H:%i') AS end_time,completed,joint_id,(SELECT creator_id FROM schedule_joint j WHERE j.id=user_schedule.joint_id) AS created_by,(SELECT COUNT(*) FROM user_schedule m WHERE m.joint_id=user_schedule.joint_id) AS participant_count FROM user_schedule WHERE user_id=? AND schedule_date<=? AND (schedule_date>=? OR end_date>? OR (end_date=? AND end_time>'00:00:00')) ORDER BY schedule_date,all_day DESC,schedule_time,id LIMIT 2001`, userID, to, from, from, from)
 	return items, err
 }
+
+// Search covers every date, including the user's copies of joint schedules.
+func (r *ScheduleRepository) Search(ctx context.Context, userID int, keyword string, beforeID int64) ([]models.Schedule, error) {
+	items := make([]models.Schedule, 0)
+	err := r.db.SelectContext(ctx, &items, "SELECT "+scheduleSocialColumns+` FROM user_schedule
+		WHERE user_id=? AND (?=0 OR id<?)
+		AND (LOCATE(?,title)>0 OR LOCATE(?,location)>0 OR LOCATE(?,notes)>0)
+		ORDER BY id DESC LIMIT 50`, userID, beforeID, beforeID, keyword, keyword, keyword)
+	return items, err
+}
+
 func (r *ScheduleRepository) Create(ctx context.Context, userID int, s *models.Schedule, key string) (bool, error) {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
