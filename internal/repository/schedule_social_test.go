@@ -194,6 +194,22 @@ func TestScheduleTeamAuthorizationAndBusyRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestScheduleUserLockDistinguishesAccessFromDatabaseFailure(t *testing.T) {
+	lockErr := errors.New("lock wait timeout")
+	for _, tc := range []struct{ cause, want error }{{sql.ErrNoRows, ErrScheduleAccess}, {lockErr, lockErr}} {
+		r, m := socialMock(t)
+		m.ExpectBegin()
+		m.ExpectQuery("SELECT id FROM.*user_status=0 FOR UPDATE").WithArgs(7).WillReturnError(tc.cause)
+		m.ExpectRollback()
+		if _, err := r.CopyShare(t.Context(), 7, "token", false); !errors.Is(err, tc.want) {
+			t.Fatalf("got %v, want %v", err, tc.want)
+		}
+		if err := m.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestJointContactsRequiresCurrentParticipation(t *testing.T) {
 	r, m := socialMock(t)
 	m.ExpectQuery(regexp.QuoteMeta(`SELECT user_id FROM user_schedule WHERE joint_id=? AND user_id=?`)).WithArgs(int64(42), 7).WillReturnError(sql.ErrNoRows)

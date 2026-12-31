@@ -234,18 +234,88 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		t.Fatal("deleted schedule")
 	}
 
-	// Pin the connection for the two temporary team tables.
+	// Pin the connection so every query uses the same temporary team fixtures.
 	db.SetMaxOpenConns(1)
-	exec("CREATE TEMPORARY TABLE project (id INT PRIMARY KEY, creator_id INT, status INT, deleted_at DATETIME)")
-	exec("CREATE TEMPORARY TABLE project_members (project_id INT, user_id INT)")
-	exec("INSERT INTO project VALUES (7,2,1,NULL)")
-	exec("INSERT INTO project_members VALUES (7,1)")
+	exec("CREATE TEMPORARY TABLE user (id INT PRIMARY KEY,nickname VARCHAR(20),user_status INT,phone VARCHAR(20),wechat_id VARCHAR(20),email VARCHAR(40))")
+	exec("INSERT INTO user VALUES (1,'甲',0,'phone','wechat','email'),(2,'乙',0,NULL,NULL,NULL)")
+	exec("CREATE TEMPORARY TABLE talent_profile (id INT, user_id INT)")
+	exec("CREATE TEMPORARY TABLE project (id INT PRIMARY KEY, name VARCHAR(20), creator_id INT, status INT, deleted_at DATETIME)")
+	exec("CREATE TEMPORARY TABLE project_members (project_id INT, user_id INT, created_at DATETIME)")
+	exec("CREATE TEMPORARY TABLE project_application (project_id INT, user_id INT, status INT, joined_at TIMESTAMP)")
+	exec("CREATE TEMPORARY TABLE olive_branch_record (related_project_id INT, receiver_id INT, status INT, admitted_at TIMESTAMP)")
+	exec("CREATE TEMPORARY TABLE project_member_removal (project_id INT, user_id INT, removed_at DATETIME)")
+	exec("INSERT INTO project VALUES (7,'团队',2,1,NULL)")
+	exec("INSERT INTO project_members VALUES (7,1,'2026-11-01')")
+	denyTeam := func() {
+		t.Helper()
+		teams, err := repo.Teams(ctx, 1)
+		check(err)
+		if len(teams) != 0 {
+			t.Error("ineligible team listed")
+		}
+		if _, err := repo.TeamPeople(ctx, 1, 7); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("ineligible viewer listed members: %v", err)
+		}
+		if _, err := repo.TeamBusy(ctx, 2, 7, []int{1}, date); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("ineligible team returned schedules: %v", err)
+		}
+		if _, err := repo.CreateJoint(ctx, 2, 7, "", "restricted-team-key", []int{1, 2}, item, true); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("ineligible team booking: %v", err)
+		}
+	}
+	denyTeam() // Directly adding a person does not confirm their membership.
+	people, err := repo.TeamPeople(ctx, 2, 7)
+	check(err)
+	if len(people) != 1 || people[0].ID != 2 {
+		t.Error("unconfirmed member listed")
+	}
+	exec("INSERT INTO project_application VALUES (7,1,3,'2026-11-01')")
+	for _, status := range []int{0, 2, 4, 5} {
+		exec("UPDATE project SET status=?", status)
+		denyTeam()
+	}
+	exec("UPDATE project SET status=3")
+	teams, err := repo.Teams(ctx, 1)
+	check(err)
+	if len(teams) != 1 || teams[0].ID != 7 {
+		t.Fatal("joined applicant lost access after recruitment closed")
+	}
+	exec("UPDATE project SET status=1")
+	exec("UPDATE project_members SET created_at='2026-11-02'")
+	denyTeam() // Admission in a prior membership cannot authorize re-addition.
+	exec("INSERT INTO olive_branch_record VALUES (7,1,1,'2026-11-02')")
+	exec("INSERT INTO project_member_removal VALUES (7,1,'2026-11-02')")
+	denyTeam() // Removal and re-addition can share a second.
+	exec("UPDATE project_member_removal SET removed_at='2026-11-02 00:00:01'")
+	denyTeam() // The application and database clocks can straddle a second.
+	exec("UPDATE olive_branch_record SET admitted_at='2026-11-03'")
+	people, err = repo.TeamPeople(ctx, 1, 7)
+	check(err)
+	if len(people) != 2 {
+		t.Fatal("confirmed invitation missing")
+	}
+
+	var jointID int64
+	check(db.Get(&jointID, "SELECT id FROM schedule_joint WHERE creator_id=2 AND request_key='same-request-key'"))
+	checkContacts := func(visible bool) {
+		t.Helper()
+		people, err := repo.JointPeople(ctx, 2, jointID)
+		check(err)
+		if len(people) != 2 || people[0].ID != 1 || (people[0].Phone != "") != visible ||
+			(people[0].Wechat != "") != visible || (people[0].Email != "") != visible {
+			t.Errorf("joint roster or contact visibility incorrect, want visible=%v", visible)
+		}
+	}
+	checkContacts(false) // An active member has opted out.
+	check(repo.SavePrivacy(ctx, 1, nil, &on))
+	checkContacts(true)
 
 	// Restrict live links while the owner is inactive, including permanent calendars.
 	calendar, err := repo.Share(ctx, 1, "calendar", "", 0, "", true)
 	check(err)
 	for _, status := range []int{models.UserStatusBanned, models.UserStatusGraduated} {
 		exec("UPDATE user SET user_status=? WHERE id=1", status)
+		checkContacts(false)
 		if _, _, err := repo.ViewShare(ctx, calendar.Token, draft.Date); !errors.Is(err, ErrScheduleAccess) {
 			t.Errorf("status %d: calendar accessible: %v", status, err)
 		}
@@ -268,6 +338,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		}
 	}
 	exec("UPDATE user SET user_status=0 WHERE id=1")
+	checkContacts(true)
 	_, _, err = repo.ViewShare(ctx, calendar.Token, draft.Date)
 	check(err)
 

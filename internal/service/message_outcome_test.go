@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
 	"github.com/kuaizu-team/kuaizu-service/internal/models"
 	"github.com/kuaizu-team/kuaizu-service/internal/repository"
 	"github.com/kuaizu-team/kuaizu-service/internal/wechat"
+	"github.com/stretchr/testify/require"
 	"io"
 	"net/http"
 	"strings"
@@ -47,6 +51,53 @@ type deliveryPolicyRepo struct {
 func (r *deliveryPolicyRepo) BeginDispatch(context.Context, int64, int) (bool, error) {
 	r.dispatches++
 	return true, nil
+}
+
+func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
+	raw, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer raw.Close()
+	dispatch := &deliveryPolicyRepo{}
+	repo := repository.New(sqlx.NewDb(raw, "sqlmock"))
+	repo.User, repo.WxSubscribeDelivery = &deliveryPolicyUserRepo{}, dispatch
+	s := NewMessageService(repo, wechat.NewClientWithConfig("test-app", "test-secret"))
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	var sent []wechat.SubscribeMessageRequest
+	http.DefaultTransport = deliveryPolicyTransport(func(req *http.Request) (*http.Response, error) {
+		body := `{"access_token":"test-token","expires_in":7200}`
+		if req.URL.Path == "/cgi-bin/message/subscribe/send" {
+			var msg wechat.SubscribeMessageRequest
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&msg))
+			sent = append(sent, msg)
+			body = `{"errcode":0}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+
+	queued := map[string]string{"title": "旧标题", "remark": "旧备注", "start": "09:00", "end": "10:00"}
+	send := func(key string, attempt int, rows *sqlmock.Rows) error {
+		mock.ExpectQuery("FROM msg_template_config").WithArgs(key).WillReturnRows(sqlmock.NewRows([]string{"template_id", "content_json"}).
+			AddRow("test-template", `{"title":"thing1","remark":"thing2","start":"time3","end":"time4"}`))
+		mock.ExpectQuery("FROM schedule_reminder_event e JOIN user_schedule s.*s.completed=0 AND e.slot=").WillReturnRows(rows)
+		_, err := s.deliverSubscribeMsg(t.Context(), 7, key, queued, "", &models.WxSubscribeDelivery{ID: 12, UserID: 7, AttemptCount: attempt})
+		return err
+	}
+	columns := []string{"title", "notes", "all_day", "time", "end_time"}
+	require.NoError(t, send(repository.ScheduleReminder, 2, sqlmock.NewRows(columns).AddRow("新标题", "  新备注 ", false, "09:00", "10:30")))
+	require.NoError(t, send(repository.ScheduleReminder, 1, sqlmock.NewRows(columns).AddRow("全天", "", true, nil, nil)))
+	require.NoError(t, send(repository.ScheduleBooking, 1, sqlmock.NewRows(columns).AddRow("预约", "", false, "09:00", "10:30")))
+	require.ErrorAs(t, send(repository.ScheduleReminder, 3, sqlmock.NewRows(columns)), &permanentSubscribeDeliveryError{})
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Equal(t, 3, dispatch.dispatches)
+	require.Len(t, sent, 3)
+	require.Equal(t, "新标题", sent[0].Data["thing1"].Value)
+	require.Equal(t, "新备注", sent[0].Data["thing2"].Value)
+	require.Equal(t, "09:00", sent[0].Data["time3"].Value)
+	require.Equal(t, "10:30", sent[0].Data["time4"].Value)
+	require.Equal(t, "点击查看日程", sent[1].Data["thing2"].Value)
+	require.Equal(t, "23:59", sent[1].Data["time4"].Value)
+	require.Equal(t, "旧备注", sent[2].Data["thing2"].Value)
 }
 
 func TestRealSubscribeClientPreservesDeliveryOutcomeBoundary(t *testing.T) {

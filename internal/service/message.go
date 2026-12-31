@@ -184,11 +184,11 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 	}
 
 	if bizKey == repository.ScheduleReminder || bizKey == repository.ScheduleBooking {
-		current, err := repository.NewScheduleRepository(s.repo.DB()).ReminderCurrent(ctx, delivery.ID, bizKey)
+		businessData, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, bizKey, businessData)
 		if err != nil {
 			return config.TemplateID, err
 		}
-		if !current {
+		if businessData == nil {
 			return config.TemplateID, permanentSubscribeDeliveryError{err: errors.New("schedule no longer due")}
 		}
 	}

@@ -50,6 +50,19 @@ func reminderSlot(item models.Schedule) string {
 	return item.Date + " " + *item.Time
 }
 
+func reminderData(item models.Schedule) map[string]string {
+	start, end := "00:00", "23:59"
+	if !item.AllDay {
+		start = *item.Time
+		end = start
+		if item.EndTime != nil {
+			end = *item.EndTime
+		}
+	}
+	remark := reminderText(item.Notes, "点击查看日程")
+	return map[string]string{"title": reminderText(item.Title, "日程"), "start": start, "end": end, "remark": remark}
+}
+
 // Reserve one grant, the unique occurrence and its durable outbox entry atomically.
 func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item models.Schedule, creator int) (int64, error) {
 	key := ScheduleReminder
@@ -63,16 +76,7 @@ func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item model
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return 0, err
 	}
-	start, end := "00:00", "23:59"
-	if !item.AllDay {
-		start = *item.Time
-		end = start
-		if item.EndTime != nil {
-			end = *item.EndTime
-		}
-	}
-	remark := reminderText(item.Notes, "点击查看日程")
-	data := map[string]string{"title": reminderText(item.Title, "日程"), "start": start, "end": end, "remark": remark}
+	data := reminderData(item)
 	if creator != 0 {
 		var name string
 		if err := tx.GetContext(ctx, &name, "SELECT COALESCE(nickname,'') FROM user WHERE id=?", creator); err != nil {
@@ -149,16 +153,27 @@ func ScheduleNow() string {
 	return time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
 }
 
-func (r *ScheduleRepository) ReminderCurrent(ctx context.Context, id int64, key string) (bool, error) {
-	query := `SELECT COUNT(*) FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
- WHERE e.delivery_id=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
-	args := []any{id}
+// Recheck the slot and read edits in one query on every dispatch, including retries.
+func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, key string, queued map[string]string) (map[string]string, error) {
+	query := `SELECT s.title,s.notes,s.all_day,TIME_FORMAT(s.schedule_time,'%H:%i') AS time,TIME_FORMAT(s.end_time,'%H:%i') AS end_time
+ FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
+ WHERE e.delivery_id=? AND e.biz_key=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
+	args := []any{id, key}
 	if key == ScheduleReminder {
 		now := ScheduleNow()
 		query += " AND " + reminderDue
 		args = append(args, now, now, now, now, now, now)
 	}
-	var n int
-	err := r.db.GetContext(ctx, &n, query, args...)
-	return n == 1, err
+	var item models.Schedule
+	err := r.db.GetContext(ctx, &item, query, args...)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if key == ScheduleBooking {
+		return queued, nil
+	}
+	return reminderData(item), nil
 }

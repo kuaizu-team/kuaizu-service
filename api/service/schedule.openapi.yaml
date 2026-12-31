@@ -388,7 +388,10 @@ paths:
   /users/me/schedule-social/teams:
     get:
       operationId: scheduleTeamsList
-      description: Authenticated schedule social operation; requires 20261117_schedule_social.sql.
+      description: >-
+        Lists approved and recruitment-complete projects for active creators and confirmed members.
+        Membership requires an admitted application or accepted olive branch for the current membership.
+        Direct roster entries and previous admissions alone do not grant schedule access.
       responses:
         '200':
           description: Standard code/message/data envelope
@@ -439,7 +442,8 @@ paths:
     get:
       operationId: scheduleTeamBusy
       description: >-
-        The viewer and every selected user must have active accounts and be the current project creator or a member. Details are visible by default.
+        The viewer and every selected user must be eligible for this team under scheduleTeamsList.
+        Only eligible people are listed. Details are visible by default.
         Disabling teamDetails limits other members to busy times.
       responses:
         '200':
@@ -486,7 +490,8 @@ paths:
         All participants must have active accounts. Day links require a start on the shared date and an end
         no later than 00:00 the next day. Calendar links and teams allow overnight bookings.
         Provide a calendar/day token OR projectId with selected userIds. Token derives exactly viewer + owner;
-        team selection must include creator. 2-20 participants, 50 creations per day. Copies and page-local
+        team selection must include the booking creator and only members eligible under scheduleTeamsList.
+        Omit userIds for token bookings. 2-20 participants, 50 creations per day. Copies and page-local
         notifications commit atomically; completion is per user. needsConfirmation=true means no write; explicit
         acknowledgement allows conflicts. Reusing a requestKey with different content or participants returns 400.
       requestBody:
@@ -550,7 +555,9 @@ paths:
     get:
       operationId: scheduleJointPeople
       description: >-
-        Only current participants may see people. Contact fields are returned when memberContacts is enabled (default). Existing public profile routes and contact policies are not modified.
+        Only current participants may see people. Banned or graduated participants remain listed.
+        Contact fields require an active account and memberContacts enabled (default).
+        Existing public profile routes and contact policies are not modified.
       responses:
         '200':
           description: Standard code/message/data envelope

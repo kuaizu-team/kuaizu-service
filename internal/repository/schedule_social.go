@@ -136,10 +136,14 @@ func scheduleShare(ctx context.Context, db sqlx.ExtContext, token string, lock b
 		query += ` FOR UPDATE`
 	}
 	err := sqlx.GetContext(ctx, db, &s, query, token)
-	if err == sql.ErrNoRows {
-		err = ErrScheduleAccess
+	return s, scheduleAccessError(err)
+}
+
+func scheduleAccessError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrScheduleAccess
 	}
-	return s, err
+	return err
 }
 func (r *ScheduleRepository) ViewShare(ctx context.Context, token, date string) (models.ScheduleShare, []models.Schedule, error) {
 	share, err := scheduleShare(ctx, r.db, token, false)
@@ -181,26 +185,47 @@ type ScheduleTeam struct {
 	Name string `db:"name" json:"name"`
 }
 
+// Only active projects and confirmed admissions for this membership can share schedules.
+// An admission must also be newer than any removal, even for same-second re-additions.
+const scheduleTeamScope = ` FROM project p
+	LEFT JOIN project_members m ON m.project_id=p.id
+	JOIN user u ON u.user_status=0 AND (u.id=p.creator_id OR u.id=m.user_id)
+	LEFT JOIN project_application a ON a.project_id=m.project_id AND a.user_id=m.user_id
+		AND a.status=3 AND a.joined_at>=m.created_at
+	LEFT JOIN olive_branch_record o ON o.related_project_id=m.project_id AND o.receiver_id=m.user_id
+		AND o.status=1 AND o.admitted_at>=m.created_at
+	WHERE p.deleted_at IS NULL AND p.status IN (1,3) AND (p.creator_id=u.id OR (
+		(a.joined_at IS NOT NULL OR o.admitted_at IS NOT NULL) AND NOT EXISTS (
+			SELECT 1 FROM project_member_removal r WHERE r.project_id=m.project_id AND r.user_id=m.user_id
+			AND (a.joined_at IS NULL OR r.removed_at>=a.joined_at)
+			AND (o.admitted_at IS NULL OR r.removed_at>=o.admitted_at))))`
+
 func (r *ScheduleRepository) Teams(ctx context.Context, uid int) ([]ScheduleTeam, error) {
 	items := []ScheduleTeam{}
-	err := r.db.SelectContext(ctx, &items, `SELECT p.id,p.name FROM project p WHERE p.deleted_at IS NULL AND p.status<>4 AND (p.creator_id=? OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=?)) ORDER BY p.id DESC LIMIT 100`, uid, uid)
+	err := r.db.SelectContext(ctx, &items, "SELECT DISTINCT p.id,p.name"+scheduleTeamScope+" AND u.id=? ORDER BY p.id DESC LIMIT 100", uid)
 	return items, err
 }
+
 func scheduleTeamAllowed(ctx context.Context, db sqlx.ExtContext, pid, uid int) error {
 	var exists bool
-	err := sqlx.GetContext(ctx, db, &exists, `SELECT EXISTS(SELECT 1 FROM project p JOIN user u ON u.id=? AND u.user_status=0
-		WHERE p.id=? AND p.deleted_at IS NULL AND p.status<>4 AND (p.creator_id=u.id OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=u.id)))`, uid, pid)
+	query := "SELECT 1" + scheduleTeamScope + " AND u.id=? AND p.id=?"
+	if _, booking := db.(*sqlx.Tx); booking {
+		// Keep the project and current membership valid until the joint write commits.
+		query += " FOR SHARE OF p,m"
+	}
+	err := sqlx.GetContext(ctx, db, &exists, "SELECT EXISTS("+query+")", uid, pid)
 	if err == nil && !exists {
 		return ErrScheduleAccess
 	}
 	return err
 }
+
 func (r *ScheduleRepository) TeamPeople(ctx context.Context, uid, pid int) ([]models.SchedulePerson, error) {
 	if err := scheduleTeamAllowed(ctx, r.db, pid, uid); err != nil {
 		return nil, err
 	}
 	people := []models.SchedulePerson{}
-	err := r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id FROM `user` u WHERE u.user_status=0 AND (u.id=(SELECT creator_id FROM project WHERE id=?) OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.user_id=u.id)) ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, pid, uid)
+	err := r.db.SelectContext(ctx, &people, "SELECT DISTINCT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id"+scheduleTeamScope+" AND p.id=? ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, uid)
 	return people, err
 }
 
@@ -256,7 +281,7 @@ func scheduleLockUsers(ctx context.Context, tx *sqlx.Tx, ids []int) error {
 		var found int
 		err := tx.GetContext(ctx, &found, "SELECT id FROM `user` WHERE id=? AND user_status=0 FOR UPDATE", id)
 		if err != nil {
-			return ErrScheduleAccess
+			return scheduleAccessError(err)
 		}
 	}
 	return nil
@@ -488,10 +513,16 @@ func (r *ScheduleRepository) JointPeople(ctx context.Context, uid int, jid int64
 	var found int
 	err := r.db.GetContext(ctx, &found, `SELECT user_id FROM user_schedule WHERE joint_id=? AND user_id=?`, jid, uid)
 	if err != nil {
-		return nil, ErrScheduleAccess
+		return nil, scheduleAccessError(err)
 	}
 	people := []models.SchedulePerson{}
-	err = r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,COALESCE((SELECT id FROM talent_profile WHERE user_id=u.id LIMIT 1),0) AS profile_id,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.phone,'') ELSE '' END AS phone,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.wechat_id,'') ELSE '' END AS wechat,CASE WHEN COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.email,'') ELSE '' END AS email FROM user_schedule s JOIN `user` u ON u.id=s.user_id LEFT JOIN schedule_privacy p ON p.user_id=u.id WHERE s.joint_id=? ORDER BY u.id", jid)
+	err = r.db.SelectContext(ctx, &people, `SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,
+		COALESCE((SELECT id FROM talent_profile WHERE user_id=u.id LIMIT 1),0) AS profile_id,
+		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.phone,'') ELSE '' END AS phone,
+		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.wechat_id,'') ELSE '' END AS wechat,
+		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.email,'') ELSE '' END AS email
+		FROM user_schedule s JOIN user u ON u.id=s.user_id LEFT JOIN schedule_privacy p ON p.user_id=u.id
+		WHERE s.joint_id=? ORDER BY u.id`, jid)
 	return people, err
 }
 
@@ -504,14 +535,14 @@ func (r *ScheduleRepository) LeaveJoint(ctx context.Context, uid int, jid int64,
 	defer tx.Rollback()
 	var creator int
 	if err = tx.GetContext(ctx, &creator, `SELECT creator_id FROM schedule_joint WHERE id=? FOR UPDATE`, jid); err != nil {
-		return ErrScheduleAccess
+		return scheduleAccessError(err)
 	}
 	if action != "" && ((creator == uid && action != "cancel") || (creator != uid && action != "leave")) {
 		return fmt.Errorf("%w: 操作与参与身份不符，请刷新日程", ErrScheduleRule)
 	}
 	var own int64
 	if err = tx.GetContext(ctx, &own, `SELECT id FROM user_schedule WHERE joint_id=? AND user_id=?`, jid, uid); err != nil {
-		return ErrScheduleAccess
+		return scheduleAccessError(err)
 	}
 	people := []int{}
 	if err = tx.SelectContext(ctx, &people, `SELECT user_id FROM user_schedule WHERE joint_id=? ORDER BY user_id`, jid); err != nil {
