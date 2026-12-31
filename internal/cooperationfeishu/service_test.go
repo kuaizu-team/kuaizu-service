@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -136,6 +137,40 @@ func TestIncompleteSchemaReadCannotTriggerReplacement(t *testing.T) {
 		})
 	}
 }
+func TestFinishSyncLogsWarningsWithoutReportingFailure(t *testing.T) {
+	raw, m, err := sqlmock.New()
+	require.NoError(t, err)
+	defer raw.Close()
+	s := &Service{db: sqlx.NewDb(raw, "sqlmock")}
+	warning := &syncWarning{message: "报名数据已同步；默认项目未清理"}
+	for _, tc := range []struct {
+		err                  error
+		status, message, log string
+	}{
+		{nil, "succeeded", "报名数据已同步到商单文档下的学校报名表", ""},
+		{warning, "succeeded", warning.message, "sync warning cooperation=9"},
+		{fmt.Errorf("wrapped: %w", warning), "succeeded", warning.message, "sync warning cooperation=9"},
+		{errors.New("private detail"), "failed", "同步失败，请检查应用授权和表格权限", "sync failed cooperation=9"},
+		{errNeedsAttention, "needs_attention", "远端创建结果待核对，请联系技术人员确认后重试", "sync failed cooperation=9"},
+	} {
+		m.ExpectExec("UPDATE cooperation_feishu_target SET status=").
+			WithArgs(tc.status, tc.message, tc.status, int64(9)).WillReturnResult(sqlmock.NewResult(0, 1))
+		var out strings.Builder
+		s.finishSync(9, tc.err, &out)
+		require.NoError(t, m.ExpectationsWereMet())
+		if tc.err == nil {
+			require.Empty(t, out.String())
+		} else {
+			require.Contains(t, out.String(), tc.log)
+		}
+		require.NotContains(t, out.String(), "private detail")
+		require.NotContains(t, out.String(), warning.message)
+		if tc.status == "succeeded" {
+			require.NotContains(t, out.String(), "failed")
+		}
+	}
+}
+
 func TestMarkRunningLocksBindingAndCommitsBeforeLaunch(t *testing.T) {
 	raw, m, err := sqlmock.New()
 	require.NoError(t, err)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -243,6 +244,10 @@ func (s *Service) run(cooperationID int64, adminID int) {
 	defer cancel()
 	ctx = withAdminID(ctx, adminID)
 	err := s.sync(ctx, cooperationID, adminID)
+	s.finishSync(cooperationID, err, os.Stderr)
+}
+
+func (s *Service) finishSync(cooperationID int64, err error, stderr io.Writer) {
 	status, message := "succeeded", "报名数据已同步到商单文档下的学校报名表"
 	if err != nil {
 		status, message = "failed", "同步失败，请检查应用授权和表格权限"
@@ -257,14 +262,16 @@ func (s *Service) run(cooperationID int64, adminID int) {
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer finishCancel()
 	if _, dbErr := s.db.ExecContext(finishCtx, `UPDATE cooperation_feishu_target SET status=?,message=?,synced_at=CASE WHEN ?='succeeded' THEN NOW() ELSE synced_at END WHERE cooperation_id=?`, status, message, status, cooperationID); dbErr != nil {
-		fmt.Fprintf(os.Stderr, "cooperation feishu status persistence failed cooperation=%d: %v\n", cooperationID, dbErr)
+		fmt.Fprintf(stderr, "cooperation feishu status persistence failed cooperation=%d: %v\n", cooperationID, dbErr)
 	}
-	if err != nil {
+	if warning != nil {
+		fmt.Fprintf(stderr, "cooperation feishu sync warning cooperation=%d\n", cooperationID)
+	} else if err != nil {
 		var apiErr *feishusync.APIError
 		if errors.As(err, &apiErr) {
-			fmt.Fprintf(os.Stderr, "cooperation feishu sync failed cooperation=%d error_type=%T feishu_http_status=%d feishu_code=%d\n", cooperationID, err, apiErr.Status, apiErr.Code)
+			fmt.Fprintf(stderr, "cooperation feishu sync failed cooperation=%d error_type=%T feishu_http_status=%d feishu_code=%d\n", cooperationID, err, apiErr.Status, apiErr.Code)
 		} else {
-			fmt.Fprintf(os.Stderr, "cooperation feishu sync failed cooperation=%d error_type=%T\n", cooperationID, err)
+			fmt.Fprintf(stderr, "cooperation feishu sync failed cooperation=%d error_type=%T\n", cooperationID, err)
 		}
 	}
 }

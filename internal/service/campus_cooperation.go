@@ -440,11 +440,11 @@ func (s *CampusCooperationService) SaveOrder(ctx context.Context, adminID int, i
 		}
 	} else {
 		var existing struct {
-			Status   string  `db:"status"`
+			orderOrigin
 			Template *string `db:"content_template"`
 			WikiNode *string `db:"feishu_wiki_node_token"`
 		}
-		if err := tx.GetContext(ctx, &existing, `SELECT status,content_template,feishu_wiki_node_token FROM commercial_order WHERE id=? FOR UPDATE`, id); err != nil {
+		if err := tx.GetContext(ctx, &existing, `SELECT status,content_template,feishu_wiki_node_token,origin_school_id,promotion_status FROM commercial_order WHERE id=? FOR UPDATE`, id); err != nil {
 			return 0, cooperationError(err)
 		}
 		if existing.Status == "ended" && in.Status != "ended" {
@@ -475,7 +475,11 @@ func (s *CampusCooperationService) SaveOrder(ctx context.Context, adminID int, i
 		if in.FeishuWikiNodeToken != nil && *in.FeishuWikiNodeToken == "" {
 			in.FeishuWikiNodeToken = nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE commercial_order SET name=?,company_name=?,description=?,feishu_wiki_node_token=?,status=?,content_template=?,updated_by=?,promotion_status=IF(origin_school_id IS NOT NULL AND promotion_status='submitted','local',promotion_status) WHERE id=?`, in.Name, in.CompanyName, in.Description, in.FeishuWikiNodeToken, in.Status, templateValue, adminID, id); err != nil {
+		update := `UPDATE commercial_order SET name=?,company_name=?,description=?,feishu_wiki_node_token=?,status=?,content_template=?,updated_by=?`
+		if existing.SchoolID != nil && existing.Promotion == "submitted" {
+			update += `,promotion_status='local',promotion_consent_by=NULL,promotion_consent_at=NULL`
+		}
+		if _, err := tx.ExecContext(ctx, update+" WHERE id=?", in.Name, in.CompanyName, in.Description, in.FeishuWikiNodeToken, in.Status, templateValue, adminID, id); err != nil {
 			return 0, err
 		}
 		if in.Status == "ended" && existing.Status != "ended" {
