@@ -230,6 +230,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		t.Fatal(ids)
 	}
 	// Suspension can happen after the scan or after a booking was already queued.
+	exec("UPDATE wx_subscribe_delivery SET status='PREPARING',attempt_count=1 WHERE id=?", booking)
 	var first int64
 	check(db.Get(&first, "SELECT id FROM user_schedule WHERE user_id=1 AND joint_id IS NOT NULL"))
 	for _, status := range []int{models.UserStatusBanned, models.UserStatusGraduated} {
@@ -240,7 +241,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		check(err)
 		remaining, err := repo.ReminderCounts(ctx, 1)
 		check(err)
-		data, _, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": item.Title})
+		data, _, err := repo.CurrentReminderData(ctx, booking, 1, ScheduleBooking, map[string]string{"title": item.Title})
 		check(err)
 		if len(visible) != 1 || visible[0] == first || delivery != 0 || remaining[ScheduleReminder] != 2 || data != nil {
 			t.Fatalf("status %d: inactive recipient scanned, charged or sent a reminder", status)
@@ -417,7 +418,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	check(err)
 
 	// The dispatch snapshot precedes a client grant and a late 43101.
-	_, grantID, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": "meeting"})
+	_, grantID, err := repo.CurrentReminderData(ctx, booking, 1, ScheduleBooking, map[string]string{"title": "meeting"})
 	check(err)
 	if grantID == 0 {
 		t.Fatal("missing dispatch grant snapshot")
@@ -439,11 +440,12 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		if result.BookingDelivery == 0 {
 			t.Fatal("missing delivery", key)
 		}
+		exec("UPDATE wx_subscribe_delivery SET status='PREPARING',attempt_count=1 WHERE id=?", result.BookingDelivery)
 		return result.BookingDelivery
 	}
 	held := book("held-before-refusal")
 	grant(1, ScheduleBooking)
-	_, reject.GrantID, err = repo.CurrentReminderData(ctx, held, ScheduleBooking, nil)
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, held, 1, ScheduleBooking, nil)
 	check(err)
 	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
 	counts, err = repo.ReminderCounts(ctx, 1)
@@ -456,7 +458,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	grant(1, ScheduleBooking)
 	grant(1, ScheduleBooking)
 	a := book("late-refusal-first")
-	_, reject.GrantID, err = repo.CurrentReminderData(ctx, a, ScheduleBooking, nil)
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, a, 1, ScheduleBooking, nil)
 	check(err)
 	grant(1, ScheduleBooking)
 	b := book("late-refusal-second")
@@ -475,7 +477,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if counts[ScheduleBooking] != 1 {
 		t.Fatal("repeated old refusal lost a later grant", counts)
 	}
-	data, _, err := repo.CurrentReminderData(ctx, held, ScheduleBooking, map[string]string{"title": "old"})
+	data, _, err := repo.CurrentReminderData(ctx, held, 1, ScheduleBooking, map[string]string{"title": "old"})
 	check(err)
 	if data != nil {
 		t.Fatal("revoked pending reminder could spend a new grant")
@@ -487,6 +489,32 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	check(err)
 	if counts[ScheduleBooking] != 1 {
 		t.Fatal("revoked grant refunded", counts)
+	}
+	// Both deliveries were queued before a top-up. The second dispatch retries
+	// after the top-up, before the first delivery's refusal reaches us.
+	grant(1, ScheduleBooking)
+	a = book("queued-before-topup-a")
+	b = book("queued-before-topup-b")
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, a, 1, ScheduleBooking, nil)
+	check(err)
+	grant(1, ScheduleBooking)
+	exec("UPDATE wx_subscribe_delivery SET status='PREPARING',attempt_count=2 WHERE id=?", b)
+	data, _, err = repo.CurrentReminderData(ctx, b, 1, ScheduleBooking, map[string]string{"title": "stale"})
+	check(err)
+	if data != nil {
+		t.Fatal("stale attempt still allowed to dispatch")
+	}
+	data, _, err = repo.CurrentReminderData(ctx, b, 2, ScheduleBooking, map[string]string{"title": "retry"})
+	check(err)
+	if data == nil {
+		t.Fatal("missing retry data")
+	}
+	exec("UPDATE wx_subscribe_delivery SET status='SENT' WHERE id=?", b)
+	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if counts[ScheduleBooking] != 0 {
+		t.Fatal("late refusal missed a grant spent on retry", counts)
 	}
 	day, err := repo.Share(ctx, 1, "day", "2028-12-31", 0, "", false)
 	check(err)

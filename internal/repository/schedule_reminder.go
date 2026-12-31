@@ -209,17 +209,23 @@ func ScheduleNow() string {
 	return time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
 }
 
-// Recheck the slot and read edits in one query on every dispatch, including retries.
-func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, key string, queued map[string]string) (map[string]string, int64, error) {
+// Recheck the slot and reserve against the grants visible to this attempt.
+// Never hold database locks while calling WeChat.
+func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, attempt int, key string, queued map[string]string) (map[string]string, int64, error) {
+	tx, err := r.db.BeginTxx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
 	query := `SELECT s.title,s.notes,s.all_day,TIME_FORMAT(s.schedule_time,'%H:%i') AS time,TIME_FORMAT(s.end_time,'%H:%i') AS end_time,
- (SELECT COALESCE(MAX(h.id),0) FROM wx_subscribe_status_history h
-  WHERE h.user_id=s.user_id AND h.biz_key=e.biz_key AND h.source='client_sync' AND h.result='accept') AS grant_id
+ s.user_id,e.grant_id,q.remaining
  FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
  JOIN user u ON u.id=s.user_id AND u.user_status=0
  JOIN schedule_reminder_quota q ON q.user_id=s.user_id AND q.biz_key=e.biz_key
  AND (q.rejected_through=0 OR e.grant_id>q.rejected_through)
+ JOIN wx_subscribe_delivery d ON d.id=e.delivery_id AND d.status='PREPARING' AND d.attempt_count=?
  WHERE e.delivery_id=? AND e.biz_key=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
-	args := []any{id, key}
+	args := []any{attempt, id, key}
 	if key == ScheduleReminder {
 		now := ScheduleNow()
 		query += " AND " + reminderDue
@@ -227,17 +233,34 @@ func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, 
 	}
 	var item struct {
 		models.Schedule
-		GrantID int64 `db:"grant_id"`
+		UserID    int   `db:"user_id"`
+		GrantID   int64 `db:"grant_id"`
+		Remaining int64
 	}
-	err := r.db.GetContext(ctx, &item, query, args...)
+	err = tx.GetContext(ctx, &item, query+" FOR UPDATE OF q,e,d", args...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	if key == ScheduleBooking {
-		return queued, item.GrantID, nil
+	var latest, unused int64
+	err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(h.id),0),COALESCE(MAX(IF(e.delivery_id IS NULL,h.id,0)),0)"+reminderGrants, item.UserID, key).Scan(&latest, &unused)
+	if err != nil {
+		return nil, 0, err
 	}
-	return reminderData(item.Schedule), item.GrantID, nil
+	// A retry may use a top-up made after enqueue. Exchange the reservation
+	// without charging again so a delayed refusal cannot count it as unspent.
+	if item.Remaining > 0 && unused > item.GrantID {
+		if _, err := tx.ExecContext(ctx, "UPDATE schedule_reminder_event SET grant_id=? WHERE delivery_id=?", unused, id); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	if key == ScheduleBooking {
+		return queued, latest, nil
+	}
+	return reminderData(item.Schedule), latest, nil
 }

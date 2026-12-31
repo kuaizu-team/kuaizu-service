@@ -92,19 +92,30 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	})
 
 	queued := map[string]string{"title": "旧标题", "remark": "旧备注", "start": "09:00", "end": "10:00"}
+	columns := []string{"title", "notes", "all_day", "time", "end_time"}
 	send := func(key string, attempt int, rows *sqlmock.Rows) error {
+		missing := rows == nil
+		if missing {
+			rows = sqlmock.NewRows(columns)
+		}
 		mock.ExpectQuery("FROM msg_template_config").WithArgs(key).WillReturnRows(sqlmock.NewRows([]string{"template_id", "content_json"}).
 			AddRow("test-template", `{"title":"thing1","remark":"thing2","start":"time3","end":"time4"}`))
+		mock.ExpectBegin()
 		mock.ExpectQuery("FROM schedule_reminder_event e JOIN user_schedule s.*JOIN user u ON u.id=s.user_id AND u.user_status=0.*s.completed=0 AND e.slot=").WillReturnRows(rows)
+		if missing {
+			mock.ExpectRollback()
+		} else {
+			mock.ExpectQuery("SELECT COALESCE.*FROM wx_subscribe_status_history").WillReturnRows(sqlmock.NewRows([]string{"latest", "unused"}).AddRow(1, 0))
+			mock.ExpectCommit()
+		}
 		_, err := s.deliverSubscribeMsg(t.Context(), 7, key, queued, "", &models.WxSubscribeDelivery{ID: 12, UserID: 7, AttemptCount: attempt})
 		return err
 	}
-	columns := []string{"title", "notes", "all_day", "time", "end_time"}
 	require.NoError(t, send(repository.ScheduleReminder, 2, sqlmock.NewRows(columns).AddRow("新标题", "  新备注 ", false, "09:00", "10:30")))
 	require.NoError(t, send(repository.ScheduleReminder, 1, sqlmock.NewRows(columns).AddRow("全天", "", true, nil, nil)))
 	require.NoError(t, send(repository.ScheduleBooking, 1, sqlmock.NewRows(columns).AddRow("预约", "", false, "09:00", "10:30")))
 	for _, key := range []string{repository.ScheduleReminder, repository.ScheduleBooking} {
-		err := send(key, 2, sqlmock.NewRows(columns))
+		err := send(key, 2, nil)
 		require.ErrorAs(t, err, &permanentSubscribeDeliveryError{})
 		if key == repository.ScheduleReminder {
 			mock.ExpectBegin()
@@ -128,7 +139,11 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	// The grant accepted while WeChat was processing the old delivery must survive.
 	refuse = true
 	mock.ExpectQuery("FROM msg_template_config").WithArgs(repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"template_id", "content_json"}).AddRow("test-template", `{"title":"thing1"}`))
-	mock.ExpectQuery("AS grant_id FROM schedule_reminder_event").WillReturnRows(sqlmock.NewRows(append(columns, "grant_id")).AddRow("会议", "", false, "09:00", "10:00", 51))
+	mock.ExpectBegin()
+	mock.ExpectQuery("FROM schedule_reminder_event e JOIN user_schedule").WillReturnRows(sqlmock.NewRows(append(columns, "user_id", "grant_id", "remaining")).AddRow("会议", "", false, "09:00", "10:00", 7, 49, 1))
+	mock.ExpectQuery("SELECT COALESCE.*FROM wx_subscribe_status_history").WithArgs(7, repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"latest", "unused"}).AddRow(51, 50))
+	mock.ExpectExec("UPDATE schedule_reminder_event SET grant_id=").WithArgs(50, 12).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT id FROM subscribe .*FOR UPDATE").WithArgs(7, repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
 	mock.ExpectQuery("SELECT rejected_through .*FOR UPDATE").WithArgs(7, repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"rejected_through"}).AddRow(0))

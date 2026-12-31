@@ -186,7 +186,7 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 
 	var grantID int64
 	if bizKey == repository.ScheduleReminder || bizKey == repository.ScheduleBooking {
-		businessData, grantID, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, bizKey, businessData)
+		businessData, grantID, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, delivery.AttemptCount, bizKey, businessData)
 		if err != nil {
 			return config.TemplateID, err
 		}
