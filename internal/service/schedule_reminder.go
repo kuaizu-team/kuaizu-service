@@ -8,17 +8,29 @@ import (
 	"github.com/kuaizu-team/kuaizu-service/internal/repository"
 )
 
+// Drain full batches faster during the five-minute all-day reminder window.
+func scheduleScanDelay(rows int) time.Duration {
+	if rows == repository.ScheduleReminderBatchSize {
+		return 5 * time.Second
+	}
+	return 30 * time.Second
+}
+
 func (s *MessageService) StartScheduleReminders(ctx context.Context) {
 	go func() {
 		repo := repository.NewScheduleRepository(s.repo.DB())
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(scheduleScanDelay(0))
 		defer ticker.Stop()
 		for {
 			ids, err := repo.DueReminders(ctx, repository.ScheduleNow())
 			if err != nil {
 				log.Printf("schedule reminder scan: %v", err)
 			}
+			ticker.Reset(scheduleScanDelay(len(ids)))
 			for _, id := range ids {
+				if ctx.Err() != nil {
+					return
+				}
 				s.queueScheduleReminder(ctx, id)
 			}
 			select {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,7 +110,9 @@ const unqueuedReminder = ` NOT EXISTS (SELECT 1 FROM schedule_reminder_event e W
 const dueReminderIDs = `SELECT s.id FROM schedule_reminder_quota q JOIN user_schedule s ON s.user_id=q.user_id
  JOIN user u ON u.id=q.user_id AND u.user_status=0
  WHERE q.biz_key=? AND q.remaining>0 AND ` + reminderDue + " AND " + unqueuedReminder
-const reminderOrder = ` ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT 200`
+const ScheduleReminderBatchSize = 200
+
+var reminderOrder = ` ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT ` + strconv.Itoa(ScheduleReminderBatchSize)
 
 func (r *ScheduleRepository) DueUserReminders(ctx context.Context, uid int, now string, importedOnly bool) ([]int64, error) {
 	query := dueReminderIDs + " AND q.user_id=?"
@@ -194,8 +197,10 @@ func ScheduleNow() string {
 }
 
 // Recheck the slot and read edits in one query on every dispatch, including retries.
-func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, key string, queued map[string]string) (map[string]string, error) {
-	query := `SELECT s.title,s.notes,s.all_day,TIME_FORMAT(s.schedule_time,'%H:%i') AS time,TIME_FORMAT(s.end_time,'%H:%i') AS end_time
+func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, key string, queued map[string]string) (map[string]string, int64, error) {
+	query := `SELECT s.title,s.notes,s.all_day,TIME_FORMAT(s.schedule_time,'%H:%i') AS time,TIME_FORMAT(s.end_time,'%H:%i') AS end_time,
+ (SELECT COALESCE(MAX(h.id),0) FROM wx_subscribe_status_history h
+  WHERE h.user_id=s.user_id AND h.biz_key=e.biz_key AND h.source='client_sync' AND h.result='accept') AS grant_id
  FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
  JOIN user u ON u.id=s.user_id AND u.user_status=0
  WHERE e.delivery_id=? AND e.biz_key=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
@@ -205,16 +210,19 @@ func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, 
 		query += " AND " + reminderDue
 		args = append(args, now, now, now, now, now, now)
 	}
-	var item models.Schedule
+	var item struct {
+		models.Schedule
+		GrantID int64 `db:"grant_id"`
+	}
 	err := r.db.GetContext(ctx, &item, query, args...)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if key == ScheduleBooking {
-		return queued, nil
+		return queued, item.GrantID, nil
 	}
-	return reminderData(item), nil
+	return reminderData(item.Schedule), item.GrantID, nil
 }

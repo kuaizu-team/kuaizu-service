@@ -184,8 +184,9 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 		page = *config.PagePath
 	}
 
+	var grantID int64
 	if bizKey == repository.ScheduleReminder || bizKey == repository.ScheduleBooking {
-		businessData, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, bizKey, businessData)
+		businessData, grantID, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, bizKey, businessData)
 		if err != nil {
 			return config.TemplateID, err
 		}
@@ -208,9 +209,10 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 			if wxErr.ErrCode == 43101 { // User refuse to accept
 				log.Printf("[MessageService.sendSubscribeMsg] user %d rejected on WeChat, syncing local state", userID)
 				if syncErr := s.repo.SubscribeConfig.UpsertWithHistory(ctx, &models.SubscribeConfig{
-					UserID: userID,
-					BizKey: bizKey,
-					Status: models.SubscribeStatusReject,
+					UserID:  userID,
+					BizKey:  bizKey,
+					Status:  models.SubscribeStatusReject,
+					GrantID: grantID,
 				}, config.TemplateID, "reject", "wechat_send"); syncErr != nil {
 					log.Printf("[MessageService.sendSubscribeMsg] sync rejection history failed: %v", syncErr)
 				}

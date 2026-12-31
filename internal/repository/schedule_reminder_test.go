@@ -240,7 +240,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		check(err)
 		remaining, err := repo.ReminderCounts(ctx, 1)
 		check(err)
-		data, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": item.Title})
+		data, _, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": item.Title})
 		check(err)
 		if len(visible) != 1 || visible[0] == first || delivery != 0 || remaining[ScheduleReminder] != 2 || data != nil {
 			t.Fatalf("status %d: inactive recipient scanned, charged or sent a reminder", status)
@@ -416,6 +416,30 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	_, _, err = repo.ViewShare(ctx, calendar.Token, draft.Date)
 	check(err)
 
+	// The dispatch snapshot precedes a client grant and a late 43101.
+	_, grantID, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": "meeting"})
+	check(err)
+	if grantID == 0 {
+		t.Fatal("missing dispatch grant snapshot")
+	}
+	grant(1, ScheduleBooking)
+	reject := &models.SubscribeConfig{UserID: 1, BizKey: ScheduleBooking, Status: models.SubscribeStatusReject, GrantID: grantID}
+	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	latest, err := configs.GetByUserIDAndBizKey(ctx, 1, ScheduleBooking)
+	check(err)
+	if counts[ScheduleBooking] != 1 || latest == nil || latest.Status != models.SubscribeStatusAccept {
+		t.Fatal("late refusal erased new grant", counts, latest)
+	}
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, booking, ScheduleBooking, nil)
+	check(err)
+	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if counts[ScheduleBooking] != 0 {
+		t.Fatal("current refusal did not clear stale grants", counts)
+	}
 	day, err := repo.Share(ctx, 1, "day", "2028-12-31", 0, "", false)
 	check(err)
 	nextDay, finish := "2029-01-01", "00:00"

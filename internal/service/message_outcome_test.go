@@ -53,6 +53,18 @@ func (r *deliveryPolicyRepo) BeginDispatch(context.Context, int64, int) (bool, e
 	return true, nil
 }
 
+func TestScheduleReminderScanDrainsPeakAndReturnsToNormal(t *testing.T) {
+	remaining := 2201
+	for elapsed := 10 * time.Second; elapsed <= 5*time.Minute && remaining > 0; {
+		n := min(repository.ScheduleReminderBatchSize, remaining)
+		remaining -= n
+		elapsed += scheduleScanDelay(n)
+	}
+	require.Zero(t, remaining)
+	require.Equal(t, 30*time.Second, scheduleScanDelay(repository.ScheduleReminderBatchSize-1))
+	require.Positive(t, scheduleScanDelay(repository.ScheduleReminderBatchSize))
+}
+
 func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	raw, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -64,6 +76,7 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 	var sent []wechat.SubscribeMessageRequest
+	refuse := false
 	http.DefaultTransport = deliveryPolicyTransport(func(req *http.Request) (*http.Response, error) {
 		body := `{"access_token":"test-token","expires_in":7200}`
 		if req.URL.Path == "/cgi-bin/message/subscribe/send" {
@@ -71,6 +84,9 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 			require.NoError(t, json.NewDecoder(req.Body).Decode(&msg))
 			sent = append(sent, msg)
 			body = `{"errcode":0}`
+			if refuse {
+				body = `{"errcode":43101,"errmsg":"refused"}`
+			}
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
@@ -108,6 +124,20 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	require.Equal(t, "点击查看日程", sent[1].Data["thing2"].Value)
 	require.Equal(t, "23:59", sent[1].Data["time4"].Value)
 	require.Equal(t, "旧备注", sent[2].Data["thing2"].Value)
+
+	// The grant accepted while WeChat was processing the old delivery must survive.
+	refuse = true
+	mock.ExpectQuery("FROM msg_template_config").WithArgs(repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"template_id", "content_json"}).AddRow("test-template", `{"title":"thing1"}`))
+	mock.ExpectQuery("AS grant_id FROM schedule_reminder_event").WillReturnRows(sqlmock.NewRows(append(columns, "grant_id")).AddRow("会议", "", false, "09:00", "10:00", 51))
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM subscribe .*FOR UPDATE").WithArgs(7, repository.ScheduleReminder).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
+	mock.ExpectQuery("SELECT COUNT.*FROM wx_subscribe_status_history .*id>").WithArgs(7, repository.ScheduleReminder, 51).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectExec("INSERT INTO wx_subscribe_status_history").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE schedule_reminder_quota SET remaining=LEAST").WithArgs(1, 7, repository.ScheduleReminder).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	_, err = s.deliverSubscribeMsg(t.Context(), 7, repository.ScheduleReminder, queued, "", &models.WxSubscribeDelivery{ID: 12, UserID: 7, AttemptCount: 3})
+	require.ErrorAs(t, err, &wechat.SubscribeMessageResponse{})
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestRealSubscribeClientPreservesDeliveryOutcomeBoundary(t *testing.T) {
