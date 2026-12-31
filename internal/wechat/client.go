@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Code2SessionResponse is the response from WeChat code2session API
@@ -97,7 +98,7 @@ type Client struct {
 	appID      string
 	appSecret  string
 	httpClient *http.Client
-	mu         sync.Mutex
+	tokenLock  *semaphore.Weighted
 	token      string
 	tokenExp   time.Time
 }
@@ -108,13 +109,7 @@ func isAccessTokenInvalidCode(code int) bool {
 
 // NewClient creates a new WeChat client from environment variables
 func NewClient() *Client {
-	return &Client{
-		appID:     os.Getenv("WECHAT_APPID"),
-		appSecret: os.Getenv("WECHAT_SECRET"),
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-	}
+	return NewClientWithConfig(os.Getenv("WECHAT_APPID"), os.Getenv("WECHAT_SECRET"))
 }
 
 // NewClientWithConfig creates a new WeChat client with explicit config
@@ -122,6 +117,7 @@ func NewClientWithConfig(appID, appSecret string) *Client {
 	return &Client{
 		appID:     appID,
 		appSecret: appSecret,
+		tokenLock: semaphore.NewWeighted(1),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
@@ -167,20 +163,22 @@ func (c *Client) Code2Session(code string) (*Code2SessionResponse, error) {
 // It uses stable_token so token refreshes remain valid when multiple processes share the same app secret.
 // https://developers.weixin.qq.com/miniprogram/dev/OpenApiDoc/mp-access-token/getStableAccessToken.html
 func (c *Client) GetAccessToken() (string, error) {
-	return c.getAccessToken(false)
+	return c.getAccessToken(context.Background(), false)
 }
 
 func (c *Client) refreshAccessToken() (string, error) {
-	return c.getAccessToken(true)
+	return c.getAccessToken(context.Background(), true)
 }
 
-func (c *Client) getAccessToken(forceRefresh bool) (string, error) {
+func (c *Client) getAccessToken(ctx context.Context, forceRefresh bool) (string, error) {
 	if c.appID == "" || c.appSecret == "" {
 		return "", fmt.Errorf("WECHAT_APPID or WECHAT_SECRET not configured")
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.tokenLock.Acquire(ctx, 1); err != nil {
+		return "", err
+	}
+	defer c.tokenLock.Release(1)
 
 	if !forceRefresh && c.token != "" && time.Now().Before(c.tokenExp.Add(-5*time.Minute)) {
 		token := c.token
@@ -197,11 +195,12 @@ func (c *Client) getAccessToken(forceRefresh bool) (string, error) {
 		return "", fmt.Errorf("marshal stable token request: %w", err)
 	}
 
-	resp, err := c.httpClient.Post(
-		"https://api.weixin.qq.com/cgi-bin/stable_token",
-		"application/json",
-		bytes.NewBuffer(reqBody),
-	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.weixin.qq.com/cgi-bin/stable_token", bytes.NewReader(reqBody))
+	if err != nil {
+		return "", fmt.Errorf("create access token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("request access token: %w", err)
 	}
@@ -321,7 +320,7 @@ func (c *Client) GenerateURLLink(ctx context.Context, input URLLinkRequest) (str
 
 	var result urlLinkResponse
 	for attempt := 0; attempt < 2; attempt++ {
-		accessToken, err := c.GetAccessToken()
+		accessToken, err := c.getAccessToken(ctx, false)
 		if err != nil {
 			return "", fmt.Errorf("get access token: %w", err)
 		}
@@ -343,7 +342,7 @@ func (c *Client) GenerateURLLink(ctx context.Context, input URLLinkRequest) (str
 		resp.Body.Close()
 
 		if isAccessTokenInvalidCode(result.ErrCode) && attempt == 0 {
-			if _, err := c.refreshAccessToken(); err != nil {
+			if _, err := c.getAccessToken(ctx, true); err != nil {
 				return "", fmt.Errorf("refresh access token: %w", err)
 			}
 			continue
