@@ -233,4 +233,63 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if id != 0 {
 		t.Fatal("deleted schedule")
 	}
+
+	// Pin the connection for the two temporary team tables.
+	db.SetMaxOpenConns(1)
+	exec("CREATE TEMPORARY TABLE project (id INT PRIMARY KEY, creator_id INT, status INT, deleted_at DATETIME)")
+	exec("CREATE TEMPORARY TABLE project_members (project_id INT, user_id INT)")
+	exec("INSERT INTO project VALUES (7,2,1,NULL)")
+	exec("INSERT INTO project_members VALUES (7,1)")
+
+	// Restrict live links while the owner is inactive, including permanent calendars.
+	calendar, err := repo.Share(ctx, 1, "calendar", "", 0, "", true)
+	check(err)
+	for _, status := range []int{models.UserStatusBanned, models.UserStatusGraduated} {
+		exec("UPDATE user SET user_status=? WHERE id=1", status)
+		if _, _, err := repo.ViewShare(ctx, calendar.Token, draft.Date); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("status %d: calendar accessible: %v", status, err)
+		}
+		if _, err := repo.CopyShare(ctx, 2, fresh.Token, true); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("status %d: item copy allowed: %v", status, err)
+		}
+		if _, err := repo.CreateJoint(ctx, 2, 0, calendar.Token, "inactive-owner-key", nil, item, true); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("status %d: booking allowed: %v", status, err)
+		}
+		people, err := repo.TeamPeople(ctx, 2, 7)
+		check(err)
+		if len(people) != 1 || people[0].ID != 2 {
+			t.Errorf("status %d: inactive participant listed", status)
+		}
+		if _, err := repo.TeamBusy(ctx, 2, 7, []int{1}, draft.Date); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("status %d: team schedules accessible: %v", status, err)
+		}
+		if _, err := repo.CreateJoint(ctx, 2, 7, "", "inactive-team-key", []int{1, 2}, item, true); !errors.Is(err, ErrScheduleAccess) {
+			t.Errorf("status %d: team booking allowed: %v", status, err)
+		}
+	}
+	exec("UPDATE user SET user_status=0 WHERE id=1")
+	_, _, err = repo.ViewShare(ctx, calendar.Token, draft.Date)
+	check(err)
+
+	day, err := repo.Share(ctx, 1, "day", "2028-12-31", 0, "", false)
+	check(err)
+	nextDay, finish := "2029-01-01", "00:00"
+	meeting := models.Schedule{Title: "跨年", Date: day.Date, Time: &start, EndDate: &nextDay, EndTime: &finish}
+	_, err = repo.CreateJoint(ctx, 2, 0, day.Token, "midnight-meeting", nil, meeting, true)
+	check(err)
+	_, err = repo.CreateJoint(ctx, 2, 0, day.Token, "all-day-meeting", nil, models.Schedule{Title: "全天", Date: day.Date, AllDay: true}, true)
+	check(err)
+	finish = "00:01"
+	if _, err := repo.CreateJoint(ctx, 2, 0, day.Token, "past-midnight-key", nil, meeting, true); !errors.Is(err, ErrScheduleRule) {
+		t.Errorf("day link allowed a booking past midnight: %v", err)
+	}
+	later, err := repo.List(ctx, 1, nextDay, nextDay)
+	check(err)
+	if len(later) != 0 {
+		t.Fatal("day link wrote into the next day")
+	}
+	_, err = repo.CreateJoint(ctx, 2, 0, calendar.Token, "calendar-overnight", nil, meeting, true)
+	check(err)
+	_, err = repo.CreateJoint(ctx, 2, 7, "", "team-overnight", []int{1, 2}, meeting, true)
+	check(err)
 }

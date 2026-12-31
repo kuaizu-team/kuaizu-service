@@ -32,7 +32,7 @@ func socialItem() models.Schedule {
 }
 func socialLock(m sqlmock.Sqlmock, ids ...int) {
 	for _, id := range ids {
-		m.ExpectQuery("SELECT id FROM.*FOR UPDATE").WithArgs(id).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
+		m.ExpectQuery("SELECT id FROM.*user_status=0 FOR UPDATE").WithArgs(id).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 	}
 }
 func socialConflict(m sqlmock.Sqlmock, uid int, found bool) {
@@ -146,11 +146,28 @@ func TestJointCreateAtomicNotificationsAndIdempotence(t *testing.T) {
 		})
 	}
 }
+func TestDayShareRejectsMultiDayJointBeforeConflictCheck(t *testing.T) {
+	r, m := socialMock(t)
+	item := socialItem()
+	end := "2026-11-19"
+	item.EndDate = &end
+	m.ExpectBegin()
+	m.ExpectQuery("SELECT .* FROM schedule_share .*revoked=0").WithArgs("token").WillReturnRows(
+		sqlmock.NewRows([]string{"owner_id", "kind", "share_date"}).AddRow(8, "day", item.Date))
+	m.ExpectRollback()
+	if _, err := r.CreateJoint(t.Context(), 7, 0, "token", "multi-day-meeting", nil, item, false); !errors.Is(err, ErrScheduleRule) {
+		t.Fatalf("expected date restriction, got %v", err)
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScheduleTeamAuthorizationAndBusyRedaction(t *testing.T) {
 	r, m := socialMock(t)
 	ctx := context.Background()
 	allowed := func(uid int, yes bool) {
-		m.ExpectQuery("SELECT EXISTS.*project p").WithArgs(3, uid, uid).WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(yes))
+		m.ExpectQuery("SELECT EXISTS.*project p.*user_status=0").WithArgs(uid, 3).WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(yes))
 	}
 	allowed(7, false)
 	if _, err := r.TeamBusy(ctx, 7, 3, []int{8}, "2026-11-17"); err != ErrScheduleAccess {

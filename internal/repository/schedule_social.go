@@ -130,7 +130,8 @@ func (r *ScheduleRepository) Revoke(ctx context.Context, uid int, id int64) erro
 }
 func scheduleShare(ctx context.Context, db sqlx.ExtContext, token string, lock bool) (models.ScheduleShare, error) {
 	var s models.ScheduleShare
-	query := `SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE token=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL)`
+	query := `SELECT id,token,owner_id,kind,share_date,payload FROM schedule_share WHERE token=? AND revoked=0 AND (expires_at>NOW() OR expires_at IS NULL)
+		AND EXISTS (SELECT 1 FROM user u WHERE u.id=schedule_share.owner_id AND u.user_status=0)`
 	if lock {
 		query += ` FOR UPDATE`
 	}
@@ -187,7 +188,8 @@ func (r *ScheduleRepository) Teams(ctx context.Context, uid int) ([]ScheduleTeam
 }
 func scheduleTeamAllowed(ctx context.Context, db sqlx.ExtContext, pid, uid int) error {
 	var exists bool
-	err := sqlx.GetContext(ctx, db, &exists, `SELECT EXISTS(SELECT 1 FROM project p WHERE p.id=? AND p.deleted_at IS NULL AND p.status<>4 AND (p.creator_id=? OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=?)))`, pid, uid, uid)
+	err := sqlx.GetContext(ctx, db, &exists, `SELECT EXISTS(SELECT 1 FROM project p JOIN user u ON u.id=? AND u.user_status=0
+		WHERE p.id=? AND p.deleted_at IS NULL AND p.status<>4 AND (p.creator_id=u.id OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.user_id=u.id)))`, uid, pid)
 	if err == nil && !exists {
 		return ErrScheduleAccess
 	}
@@ -198,7 +200,7 @@ func (r *ScheduleRepository) TeamPeople(ctx context.Context, uid, pid int) ([]mo
 		return nil, err
 	}
 	people := []models.SchedulePerson{}
-	err := r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id FROM `user` u WHERE u.user_status<>1 AND (u.id=(SELECT creator_id FROM project WHERE id=?) OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.user_id=u.id)) ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, pid, uid)
+	err := r.db.SelectContext(ctx, &people, "SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id FROM `user` u WHERE u.user_status=0 AND (u.id=(SELECT creator_id FROM project WHERE id=?) OR EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.user_id=u.id)) ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, pid, uid)
 	return people, err
 }
 
@@ -252,7 +254,7 @@ func scheduleLockUsers(ctx context.Context, tx *sqlx.Tx, ids []int) error {
 	sort.Ints(ids)
 	for _, id := range ids {
 		var found int
-		err := tx.GetContext(ctx, &found, "SELECT id FROM `user` WHERE id=? AND user_status<>1 FOR UPDATE", id)
+		err := tx.GetContext(ctx, &found, "SELECT id FROM `user` WHERE id=? AND user_status=0 FOR UPDATE", id)
 		if err != nil {
 			return ErrScheduleAccess
 		}
@@ -371,8 +373,12 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 		if share.Kind == "item" || share.OwnerID == uid {
 			return result, ErrScheduleAccess
 		}
-		if share.Kind == "day" && item.Date != share.Date {
-			return result, fmt.Errorf("%w: 请选择分享当天的日期", ErrScheduleRule)
+		if share.Kind == "day" {
+			_, end := models.ScheduleWindow(item)
+			_, limit := models.ScheduleWindow(models.Schedule{Date: share.Date, AllDay: true})
+			if item.Date != share.Date || end.After(limit) {
+				return result, fmt.Errorf("%w: 共同日程须在分享当天开始，最晚于次日 00:00 结束", ErrScheduleRule)
+			}
 		}
 		ids = []int{uid, share.OwnerID}
 	} else {

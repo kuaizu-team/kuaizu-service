@@ -214,6 +214,7 @@ paths:
       operationId: scheduleShareCreate
       description: >-
         Creates a revocable, random bearer link valid for 7 days by default. Only calendar links may be permanent. Maximum 100 active links.
+        Links can only be viewed, copied or used for bookings while the owner account is active.
         Item is an immutable snapshot; joint snapshots do not grant membership or contacts. Calendar views mask joint content.
         Retrying a key after the saved item changes returns 400. Confirm a fresh share with a new key.
       requestBody:
@@ -438,7 +439,7 @@ paths:
     get:
       operationId: scheduleTeamBusy
       description: >-
-        Requires current project creator/member status for viewer and every selected user. Details are visible by default.
+        The viewer and every selected user must have active accounts and be the current project creator or a member. Details are visible by default.
         Disabling teamDetails limits other members to busy times.
       responses:
         '200':
@@ -482,6 +483,8 @@ paths:
     post:
       operationId: scheduleJointCreate
       description: >-
+        All participants must have active accounts. Day links require a start on the shared date and an end
+        no later than 00:00 the next day. Calendar links and teams allow overnight bookings.
         Provide a calendar/day token OR projectId with selected userIds. Token derives exactly viewer + owner;
         team selection must include creator. 2-20 participants, 50 creations per day. Copies and page-local
         notifications commit atomically; completion is per user. needsConfirmation=true means no write; explicit
