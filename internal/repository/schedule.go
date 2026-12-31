@@ -76,8 +76,12 @@ func (r *ScheduleRepository) Import(ctx context.Context, userID int, items []mod
 func NewScheduleRepository(db *sqlx.DB) *ScheduleRepository { return &ScheduleRepository{db: db} }
 
 func (r *ScheduleRepository) List(ctx context.Context, userID int, from, to string) ([]models.Schedule, error) {
+	return listSchedules(ctx, r.db, userID, from, to)
+}
+
+func listSchedules(ctx context.Context, db sqlx.QueryerContext, userID int, from, to string) ([]models.Schedule, error) {
 	items := make([]models.Schedule, 0)
-	err := r.db.SelectContext(ctx, &items, `SELECT id,title,DATE_FORMAT(schedule_date,'%Y-%m-%d') AS date,all_day,TIME_FORMAT(schedule_time,'%H:%i') AS time,location,notes,DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date,TIME_FORMAT(end_time,'%H:%i') AS end_time,completed,joint_id,(SELECT creator_id FROM schedule_joint j WHERE j.id=user_schedule.joint_id) AS created_by,(SELECT COUNT(*) FROM user_schedule m WHERE m.joint_id=user_schedule.joint_id) AS participant_count FROM user_schedule WHERE user_id=? AND schedule_date<=? AND (schedule_date>=? OR end_date>? OR (end_date=? AND end_time>'00:00:00')) ORDER BY schedule_date,all_day DESC,schedule_time,id LIMIT 2001`, userID, to, from, from, from)
+	err := sqlx.SelectContext(ctx, db, &items, `SELECT id,title,DATE_FORMAT(schedule_date,'%Y-%m-%d') AS date,all_day,TIME_FORMAT(schedule_time,'%H:%i') AS time,location,notes,DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date,TIME_FORMAT(end_time,'%H:%i') AS end_time,completed,joint_id,(SELECT creator_id FROM schedule_joint j WHERE j.id=user_schedule.joint_id) AS created_by,(SELECT COUNT(*) FROM user_schedule m WHERE m.joint_id=user_schedule.joint_id) AS participant_count FROM user_schedule WHERE user_id=? AND schedule_date<=? AND (schedule_date>=? OR end_date>? OR (end_date=? AND end_time>'00:00:00')) ORDER BY schedule_date,all_day DESC,schedule_time,id LIMIT 2001`, userID, to, from, from, from)
 	return items, err
 }
 

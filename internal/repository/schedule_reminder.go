@@ -69,7 +69,8 @@ func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item model
 	if creator != 0 {
 		key = ScheduleBooking
 	}
-	res, err := tx.ExecContext(ctx, "UPDATE schedule_reminder_quota SET remaining=remaining-1 WHERE user_id=? AND biz_key=? AND remaining>0", uid, key)
+	res, err := tx.ExecContext(ctx, `UPDATE schedule_reminder_quota q JOIN user u ON u.id=q.user_id AND u.user_status=0
+ SET q.remaining=q.remaining-1 WHERE q.user_id=? AND q.biz_key=? AND q.remaining>0`, uid, key)
 	if err != nil {
 		return 0, err
 	}
@@ -105,6 +106,18 @@ const reminderDue = `s.completed=0 AND s.schedule_date BETWEEN DATE(?) AND DATE(
 const reminderSlotSQL = `CONCAT(DATE_FORMAT(s.schedule_date,'%Y-%m-%d'),' ',IF(s.all_day=1,'all',TIME_FORMAT(s.schedule_time,'%H:%i')))`
 const unqueuedReminder = ` NOT EXISTS (SELECT 1 FROM schedule_reminder_event e WHERE e.schedule_id=s.id AND e.biz_key='MSG_SCHEDULE_REMINDER' AND e.slot=` + reminderSlotSQL + `)`
 
+const dueReminderIDs = `SELECT s.id FROM schedule_reminder_quota q JOIN user_schedule s ON s.user_id=q.user_id
+ JOIN user u ON u.id=q.user_id AND u.user_status=0
+ WHERE q.biz_key=? AND q.remaining>0 AND ` + reminderDue + " AND " + unqueuedReminder
+const reminderOrder = ` ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT 200`
+
+func (r *ScheduleRepository) DueImportedReminders(ctx context.Context, uid int, now string) ([]int64, error) {
+	var ids []int64
+	err := r.db.SelectContext(ctx, &ids, dueReminderIDs+" AND q.user_id=? AND s.import_key IS NOT NULL"+reminderOrder,
+		ScheduleReminder, now, now, now, now, now, now, uid)
+	return ids, err
+}
+
 func (r *ScheduleRepository) DueReminders(ctx context.Context, now string) ([]int64, error) {
 	// Only definitively failed sends release a grant. Unknown outcomes remain reserved.
 	var failed []int64
@@ -119,9 +132,7 @@ func (r *ScheduleRepository) DueReminders(ctx context.Context, now string) ([]in
 		}
 	}
 	var ids []int64
-	err := r.db.SelectContext(ctx, &ids, `SELECT s.id FROM schedule_reminder_quota q JOIN user_schedule s ON s.user_id=q.user_id
- WHERE q.biz_key=? AND q.remaining>0 AND `+reminderDue+" AND "+unqueuedReminder+`
- ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT 200`, ScheduleReminder, now, now, now, now, now, now)
+	err := r.db.SelectContext(ctx, &ids, dueReminderIDs+reminderOrder, ScheduleReminder, now, now, now, now, now, now)
 	return ids, err
 }
 
@@ -157,6 +168,7 @@ func ScheduleNow() string {
 func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, key string, queued map[string]string) (map[string]string, error) {
 	query := `SELECT s.title,s.notes,s.all_day,TIME_FORMAT(s.schedule_time,'%H:%i') AS time,TIME_FORMAT(s.end_time,'%H:%i') AS end_time
  FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
+ JOIN user u ON u.id=s.user_id AND u.user_status=0
  WHERE e.delivery_id=? AND e.biz_key=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
 	args := []any{id, key}
 	if key == ScheduleReminder {

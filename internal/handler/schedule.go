@@ -52,6 +52,9 @@ func (s *Server) importSchedules(c echo.Context) error {
 		c.Logger().Error("schedule import transaction failed")
 		return InternalError(c, "课表导入失败，请稍后重试")
 	}
+	if created > 0 && s.svc != nil && s.svc.Message != nil {
+		s.svc.Message.DispatchImportedReminders(GetUserID(c))
+	}
 	return Success(c, map[string]int{"created": created, "skipped": skipped})
 }
 func (s *Server) scheduleRepo() *repository.ScheduleRepository {
@@ -178,6 +181,9 @@ func (s *Server) completeSchedule(c echo.Context) error {
 	}
 	if err != nil {
 		return InternalError(c, "完成状态更新失败")
+	}
+	if !*request.Completed && s.svc != nil && s.svc.Message != nil {
+		s.svc.Message.DispatchScheduleReminder(id)
 	}
 	return Success(c, map[string]bool{"completed": *request.Completed})
 }

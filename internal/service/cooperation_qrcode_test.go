@@ -130,7 +130,8 @@ func TestQRCodeIsApprovalGatedAndExpiresWithoutRemovingBackup(t *testing.T) {
 func TestQRCodeCleanupIsBoundedAndRetainsFailedDeletesForRetry(t *testing.T) {
 	s, m := cooperationTestService(t)
 	first, second := models.CooperationQRPrefix+"failed.png", models.CooperationQRPrefix+"success.png"
-	m.ExpectQuery(`SELECT object_key FROM campus_cooperation_image WHERE expires_at<=\? AND object_key LIKE \? ORDER BY expires_at,object_key LIMIT 100`).WithArgs(sqlmock.AnyArg(), models.CooperationQRPrefix+"%").WillReturnRows(sqlmock.NewRows([]string{"object_key"}).AddRow(first).AddRow(second))
+	expired := time.Now().Add(-time.Hour)
+	m.ExpectQuery(`SELECT object_key,expires_at FROM campus_cooperation_image WHERE expires_at<=\? AND object_key LIKE \? ORDER BY expires_at,object_key LIMIT 100`).WithArgs(sqlmock.AnyArg(), models.CooperationQRPrefix+"%").WillReturnRows(sqlmock.NewRows([]string{"object_key", "expires_at"}).AddRow(first, expired).AddRow(second, expired))
 	calls := []string{}
 	s.deleteQRFile = func(ctx context.Context, key string) error {
 		deadline, ok := ctx.Deadline()
@@ -143,7 +144,40 @@ func TestQRCodeCleanupIsBoundedAndRetainsFailedDeletesForRetry(t *testing.T) {
 		return nil
 	}
 	m.ExpectExec(`DELETE FROM campus_cooperation_image WHERE object_key=\? AND expires_at<=\?`).WithArgs(second, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-	s.cleanupExpiredQRCodes(context.Background())
+	s.cleanupExpiredQRCodes(context.Background(), &qrCleanupScan{})
 	require.Equal(t, []string{first, second}, calls)
+	require.NoError(t, m.ExpectationsWereMet())
+}
+
+func TestQRCodeCleanupResumesAfterFailedKeyAndWrapsForRetry(t *testing.T) {
+	s, m := cooperationTestService(t)
+	var scan qrCleanupScan
+	expired := time.Now().Add(-time.Hour)
+	first, second := models.CooperationQRPrefix+"a.png", models.CooperationQRPrefix+"b.png"
+	rows := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"object_key", "expires_at"}) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls []string
+	s.deleteQRFile = func(_ context.Context, key string) error {
+		calls = append(calls, key)
+		if len(calls) == 1 {
+			cancel() // Sweep budget runs out while the first delete fails.
+			return context.Canceled
+		}
+		return nil
+	}
+	const initial = `SELECT object_key,expires_at .* LIKE \? ORDER BY expires_at,object_key LIMIT 100`
+	m.ExpectQuery(initial).WillReturnRows(rows().AddRow(first, expired).AddRow(second, expired))
+	s.cleanupExpiredQRCodes(ctx, &scan)
+	require.Equal(t, first, scan.key)
+	m.ExpectQuery(`SELECT object_key,expires_at .*expires_at>\? OR .*expires_at=\? AND object_key>\?.*LIMIT 100`).
+		WithArgs(scan.until, models.CooperationQRPrefix+"%", expired, expired, first).WillReturnRows(rows().AddRow(second, expired))
+	m.ExpectExec("DELETE FROM campus_cooperation_image").WithArgs(second, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	s.cleanupExpiredQRCodes(t.Context(), &scan)
+	require.Zero(t, scan)
+	m.ExpectQuery(initial).WillReturnRows(rows().AddRow(first, expired))
+	m.ExpectExec("DELETE FROM campus_cooperation_image").WithArgs(first, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	s.cleanupExpiredQRCodes(t.Context(), &scan)
+	require.Equal(t, []string{first, second, first}, calls)
 	require.NoError(t, m.ExpectationsWereMet())
 }

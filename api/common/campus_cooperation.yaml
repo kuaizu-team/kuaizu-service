@@ -179,6 +179,10 @@
           "type": "string",
           "nullable": true
         },
+        "orderVersion": {
+          "type": "string",
+          "description": "Opaque proposal version for a school order before national publication. Use the version displayed when approving or promoting."
+        },
         "promotionStatus": {
           "type": "string",
           "description": "local: source school only; submitted: source owner consent recorded, platform may promote; national: all school owners may claim. Existing platform orders are national."
@@ -308,6 +312,10 @@
         "orderOriginSchoolId": {
           "type": "integer",
           "nullable": true
+        },
+        "orderVersion": {
+          "type": "string",
+          "description": "Same proposal version as CommercialOrder.orderVersion for this claimed order."
         },
         "orderPromotionStatus": {
           "type": "string",
@@ -876,7 +884,16 @@
       "required": [
         "action"
       ],
+      "anyOf": [
+        { "properties": { "action": { "type": "string", "enum": ["withdraw"] } } },
+        { "required": ["orderVersion"] }
+      ],
       "properties": {
+        "orderVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Required for submit and promote. Use the version returned with the viewed order or claim. Missing or stale versions are rejected. Not required for withdraw."
+        },
         "action": {
           "type": "string",
           "enum": [

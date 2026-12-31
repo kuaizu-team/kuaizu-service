@@ -100,7 +100,8 @@ func (s *CampusCooperationService) removeReplacedQRCodes(ctx context.Context, id
 // in API responses is enforced independently of OSS deletion or worker uptime.
 func (s *CampusCooperationService) StartQRCodeCleanup(ctx context.Context) {
 	go func() {
-		s.cleanupExpiredQRCodes(ctx)
+		var scan qrCleanupScan
+		s.cleanupExpiredQRCodes(ctx, &scan)
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -108,29 +109,51 @@ func (s *CampusCooperationService) StartQRCodeCleanup(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				s.cleanupExpiredQRCodes(ctx)
+				s.cleanupExpiredQRCodes(ctx, &scan)
 			}
 		}
 	}()
 }
 
-func (s *CampusCooperationService) cleanupExpiredQRCodes(root context.Context) {
+// One worker owns this cursor. Freeze the cutoff until the pass ends so
+// continuous uploads cannot postpone retries of failed deletions forever.
+type qrCleanupScan struct {
+	until, expiresAt time.Time
+	key              string
+}
+
+func (s *CampusCooperationService) cleanupExpiredQRCodes(root context.Context, scan *qrCleanupScan) {
 	if s.deleteQRFile == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(root, 90*time.Second)
 	defer cancel()
-	var keys []string
-	if err := s.repo.DB().SelectContext(ctx, &keys, `SELECT object_key FROM campus_cooperation_image WHERE expires_at<=? AND object_key LIKE ? ORDER BY expires_at,object_key LIMIT 100`, time.Now(), models.CooperationQRPrefix+"%"); err != nil {
+	if scan.until.IsZero() {
+		scan.until = time.Now()
+	}
+	var rows []struct {
+		Key       string    `db:"object_key"`
+		ExpiresAt time.Time `db:"expires_at"`
+	}
+	query := `SELECT object_key,expires_at FROM campus_cooperation_image WHERE expires_at<=? AND object_key LIKE ?`
+	args := []any{scan.until, models.CooperationQRPrefix + "%"}
+	if scan.key != "" {
+		query += " AND (expires_at>? OR (expires_at=? AND object_key>?))"
+		args = append(args, scan.expiresAt, scan.expiresAt, scan.key)
+	}
+	if err := s.repo.DB().SelectContext(ctx, &rows, query+" ORDER BY expires_at,object_key LIMIT 100", args...); err != nil {
 		if ctx.Err() == nil {
 			log.Printf("[CooperationQR] expiry scan failed; check QR migration: %v", err)
 		}
 		return
 	}
-	for _, key := range keys {
+	for _, row := range rows {
 		if ctx.Err() != nil {
 			return
 		}
+		// Advance on every attempted key, including timeouts. Retry on the next pass.
+		scan.expiresAt, scan.key = row.ExpiresAt, row.Key
+		key := row.Key
 		deleteCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 		err := s.deleteQRFile(deleteCtx, key)
 		stop()
@@ -142,5 +165,8 @@ func (s *CampusCooperationService) cleanupExpiredQRCodes(root context.Context) {
 			log.Printf("[CooperationQR] expired object bookkeeping failed")
 			return
 		}
+	}
+	if len(rows) < 100 {
+		*scan = qrCleanupScan{}
 	}
 }

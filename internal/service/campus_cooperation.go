@@ -41,6 +41,7 @@ func NewCampusCooperationService(repo *repository.Repository, message *MessageSe
 type CommercialOrderInput struct {
 	SchoolID            int             `json:"schoolId"`
 	Action              string          `json:"action"`
+	OrderVersion        string          `json:"orderVersion"`
 	Name                string          `json:"name"`
 	CompanyName         string          `json:"companyName"`
 	Description         *string         `json:"description"`
@@ -402,7 +403,7 @@ func (s *CampusCooperationService) MyApplications(ctx context.Context, userID, p
 
 func (s *CampusCooperationService) SaveOrder(ctx context.Context, adminID int, id int64, in CommercialOrderInput) (int64, error) {
 	if in.Action != "" {
-		return s.changeOrderPromotion(ctx, adminID, id, in.Action)
+		return s.changeOrderPromotion(ctx, adminID, id, in.Action, in.OrderVersion)
 	}
 	if err := in.Validate(); err != nil {
 		return 0, err

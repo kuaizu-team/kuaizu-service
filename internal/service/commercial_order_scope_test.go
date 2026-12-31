@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/kuaizu-team/kuaizu-service/internal/models"
 	"github.com/kuaizu-team/kuaizu-service/internal/repository"
 	"github.com/stretchr/testify/require"
 	"testing"
@@ -40,15 +41,62 @@ func TestPromotionRequiresSourceConsentAndProtectsNationalPublication(t *testing
 }
 
 func TestSourceConsentIsRecordedUnderOrderLock(t *testing.T) {
-	s, m := cooperationTestService(t)
-	m.ExpectBegin()
-	expectCooperationAdmin(m, 2, []int{42})
-	m.ExpectQuery(`SELECT origin_school_id,promotion_status,status FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"origin_school_id", "promotion_status", "status"}).AddRow(42, "local", "available"))
-	m.ExpectExec(`UPDATE commercial_order SET promotion_status='submitted',promotion_consent_by=\?,promotion_consent_at=NOW\(\),updated_by=\? WHERE id=\?`).WithArgs(7, 7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectCommit()
-	_, err := s.SaveOrder(context.Background(), 7, 3, CommercialOrderInput{Action: "submit"})
-	require.NoError(t, err)
-	require.NoError(t, m.ExpectationsWereMet())
+	school, description, wiki, template := 42, "说明", "wiki", `{"title":"已查看"}`
+	order := models.CommercialOrder{ID: 3, OriginSchoolID: &school, PromotionStatus: "local", Name: "提案", CompanyName: "公司", Status: "available", Description: &description, FeishuWikiNodeToken: &wiki, TemplateJSON: &template}
+	claim := models.CampusCooperation{CommercialOrderID: 3, OrderOriginSchoolID: &school, OrderPromotionStatus: "local", OrderName: order.Name, CompanyName: order.CompanyName, OrderStatus: order.Status, OrderDescription: &description, FeishuWikiNodeToken: &wiki, OrderTemplateJSON: &template}
+	require.NoError(t, order.DecodeTemplate())
+	require.NoError(t, claim.DecodeContent())
+	require.NotEmpty(t, claim.OrderVersion)
+	require.Equal(t, order.OrderVersion, claim.OrderVersion)
+	order.PromotionStatus = "submitted"
+	require.NoError(t, order.DecodeTemplate())
+	require.NotEqual(t, order.OrderVersion, claim.OrderVersion)
+	for _, tc := range []struct {
+		name, action, version, currentTemplate string
+		accepted                               bool
+	}{
+		{"source verifies claim", "submit", claim.OrderVersion, template, true},
+		{"platform verifies submission", "promote", order.OrderVersion, template, true},
+		{"missing consent version", "submit", "", template, false},
+		{"missing publication version", "promote", "", template, false},
+		{"edited before consent", "submit", claim.OrderVersion, `{"title":"新内容"}`, false},
+		{"edited and resubmitted before publication", "promote", order.OrderVersion, `{"title":"新内容"}`, false},
+		{"withdraw needs no version", "withdraw", "", template, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m := cooperationTestService(t)
+			m.ExpectBegin()
+			role, status := 2, "submitted"
+			if tc.action == "submit" {
+				status = "local"
+			}
+			if tc.action == "promote" {
+				role = 1
+			}
+			expectCooperationAdmin(m, role, []int{42})
+			m.ExpectQuery(`SELECT id,origin_school_id,promotion_status,status,name,company_name,description,feishu_wiki_node_token,content_template FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "origin_school_id", "promotion_status", "status", "name", "company_name", "description", "feishu_wiki_node_token", "content_template"}).
+					AddRow(3, school, status, order.Status, order.Name, order.CompanyName, description, wiki, tc.currentTemplate))
+			if tc.accepted {
+				if tc.action == "submit" {
+					m.ExpectExec(`UPDATE commercial_order SET promotion_status='submitted',promotion_consent_by=\?,promotion_consent_at=NOW\(\),updated_by=\? WHERE id=\?`).WithArgs(7, 7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+				} else {
+					next := map[string]string{"promote": "national", "withdraw": "local"}[tc.action]
+					m.ExpectExec("UPDATE commercial_order SET promotion_status='"+next+"'").WithArgs(7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+				}
+				m.ExpectCommit()
+			} else {
+				m.ExpectRollback()
+			}
+			_, err := s.SaveOrder(t.Context(), 7, 3, CommercialOrderInput{Action: tc.action, OrderVersion: tc.version})
+			if tc.accepted {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "刷新")
+			}
+			require.NoError(t, m.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestSchoolCreationAndAutomaticClaimAreAtomic(t *testing.T) {

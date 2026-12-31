@@ -65,7 +65,7 @@ func (s *CampusCooperationService) saveSchoolOrder(ctx context.Context, tx *sqlx
 	return id, tx.Commit()
 }
 
-func (s *CampusCooperationService) changeOrderPromotion(ctx context.Context, adminID int, id int64, action string) (int64, error) {
+func (s *CampusCooperationService) changeOrderPromotion(ctx context.Context, adminID int, id int64, action, version string) (int64, error) {
 	if id <= 0 {
 		return 0, ErrBadRequest("请先保存商单")
 	}
@@ -78,13 +78,17 @@ func (s *CampusCooperationService) changeOrderPromotion(ctx context.Context, adm
 	if err != nil {
 		return 0, err
 	}
-	var origin orderOrigin
-	if err = tx.GetContext(ctx, &origin, `SELECT origin_school_id,promotion_status,status FROM commercial_order WHERE id=? FOR UPDATE`, id); err != nil {
+	var order models.CommercialOrder
+	if err = tx.GetContext(ctx, &order, `SELECT id,origin_school_id,promotion_status,status,name,company_name,description,feishu_wiki_node_token,content_template FROM commercial_order WHERE id=? FOR UPDATE`, id); err != nil {
 		return 0, cooperationError(err)
 	}
+	origin := orderOrigin{SchoolID: order.OriginSchoolID, Promotion: order.PromotionStatus, Status: order.Status}
 	next, err := promotionTransition(scope, origin, action)
 	if err != nil {
 		return 0, err
+	}
+	if action != "withdraw" && (version == "" || version != order.VersionForPromotion()) {
+		return 0, ErrBadRequest("商单版本已变化或缺失，请关闭详情并刷新列表后重新确认")
 	}
 	if next == "submitted" {
 		_, err = tx.ExecContext(ctx, `UPDATE commercial_order SET promotion_status='submitted',promotion_consent_by=?,promotion_consent_at=NOW(),updated_by=? WHERE id=?`, adminID, adminID, id)

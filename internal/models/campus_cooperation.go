@@ -1,6 +1,7 @@
 package models
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ const (
 )
 
 type CommercialOrder struct {
+	OrderVersion        string          `db:"-" json:"orderVersion,omitempty"`
 	OriginSchoolID      *int            `db:"origin_school_id" json:"originSchoolId"`
 	OriginSchoolName    *string         `db:"origin_school_name" json:"originSchoolName"`
 	PromotionStatus     string          `db:"promotion_status" json:"promotionStatus"`
@@ -35,7 +37,18 @@ type CommercialOrder struct {
 	UpdatedAt           time.Time       `db:"updated_at" json:"updatedAt"`
 }
 
+// Bind approval to the exact proposal, even for multiple edits in one second.
+func (o *CommercialOrder) VersionForPromotion() string {
+	if o.OriginSchoolID == nil || o.PromotionStatus == "national" {
+		return ""
+	}
+	fields, _ := json.Marshal([]any{o.ID, o.OriginSchoolID, o.PromotionStatus, o.Status,
+		o.Name, o.CompanyName, o.Description, o.FeishuWikiNodeToken, o.TemplateJSON})
+	return fmt.Sprintf("%x", sha256.Sum256(fields))
+}
+
 func (o *CommercialOrder) DecodeTemplate() error {
+	o.OrderVersion = o.VersionForPromotion()
 	if o.TemplateJSON != nil {
 		if !json.Valid([]byte(*o.TemplateJSON)) {
 			return fmt.Errorf("invalid commercial order template")
@@ -74,6 +87,7 @@ func (c *CooperationContact) RefreshQRCode(now time.Time) {
 }
 
 type CampusCooperation struct {
+	OrderVersion         string               `db:"-" json:"orderVersion,omitempty"`
 	OrderDescription     *string              `db:"order_description" json:"orderDescription"`
 	OrderOriginSchoolID  *int                 `db:"order_origin_school_id" json:"orderOriginSchoolId"`
 	OrderPromotionStatus string               `db:"order_promotion_status" json:"orderPromotionStatus"`
@@ -112,6 +126,12 @@ type CampusCooperation struct {
 }
 
 func (c *CampusCooperation) DecodeContent() error {
+	order := CommercialOrder{
+		ID: c.CommercialOrderID, OriginSchoolID: c.OrderOriginSchoolID, PromotionStatus: c.OrderPromotionStatus,
+		Status: c.OrderStatus, Name: c.OrderName, CompanyName: c.CompanyName, Description: c.OrderDescription,
+		FeishuWikiNodeToken: c.FeishuWikiNodeToken, TemplateJSON: c.OrderTemplateJSON,
+	}
+	c.OrderVersion = order.VersionForPromotion()
 	if c.OrderTemplateJSON != nil {
 		if !json.Valid([]byte(*c.OrderTemplateJSON)) {
 			return fmt.Errorf("invalid commercial order template")

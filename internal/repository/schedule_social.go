@@ -20,8 +20,12 @@ var ErrScheduleAccess = errors.New("日程不可用或没有访问权限")
 const scheduleSocialColumns = `id,title,DATE_FORMAT(schedule_date,'%Y-%m-%d') AS date,all_day,TIME_FORMAT(schedule_time,'%H:%i') AS time,DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date,TIME_FORMAT(end_time,'%H:%i') AS end_time,completed,location,notes,joint_id`
 
 func (r *ScheduleRepository) Privacy(ctx context.Context, uid int) (models.SchedulePrivacy, error) {
+	return schedulePrivacy(ctx, r.db, uid)
+}
+
+func schedulePrivacy(ctx context.Context, db sqlx.QueryerContext, uid int) (models.SchedulePrivacy, error) {
 	var p models.SchedulePrivacy
-	err := r.db.GetContext(ctx, &p, `SELECT team_details,member_contacts FROM schedule_privacy WHERE user_id=?`, uid)
+	err := sqlx.GetContext(ctx, db, &p, `SELECT team_details,member_contacts FROM schedule_privacy WHERE user_id=?`, uid)
 	if err == sql.ErrNoRows {
 		return models.SchedulePrivacy{TeamDetails: true, MemberContacts: true}, nil
 	}
@@ -206,10 +210,10 @@ func (r *ScheduleRepository) Teams(ctx context.Context, uid int) ([]ScheduleTeam
 	return items, err
 }
 
-func scheduleTeamAllowed(ctx context.Context, db sqlx.ExtContext, pid, uid int) error {
+func scheduleTeamAllowed(ctx context.Context, db *sqlx.Tx, pid, uid int, booking bool) error {
 	var exists bool
 	query := "SELECT 1" + scheduleTeamScope + " AND u.id=? AND p.id=?"
-	if _, booking := db.(*sqlx.Tx); booking {
+	if booking {
 		// Keep the project and current membership valid until the joint write commits.
 		query += " FOR SHARE OF p,m"
 	}
@@ -220,35 +224,42 @@ func scheduleTeamAllowed(ctx context.Context, db sqlx.ExtContext, pid, uid int) 
 	return err
 }
 
-func (r *ScheduleRepository) TeamPeople(ctx context.Context, uid, pid int) ([]models.SchedulePerson, error) {
-	if err := scheduleTeamAllowed(ctx, r.db, pid, uid); err != nil {
-		return nil, err
-	}
-	people := []models.SchedulePerson{}
-	err := r.db.SelectContext(ctx, &people, "SELECT DISTINCT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id"+scheduleTeamScope+" AND p.id=? ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, uid)
-	return people, err
-}
-
 type ScheduleBusy struct {
 	UserID  int               `json:"userId"`
 	Items   []models.Schedule `json:"items"`
 	Details bool              `json:"details"`
 }
 
-func (r *ScheduleRepository) TeamBusy(ctx context.Context, uid, pid int, ids []int, date string) ([]ScheduleBusy, error) {
-	if err := scheduleTeamAllowed(ctx, r.db, pid, uid); err != nil {
+type ScheduleTeamDay struct {
+	People []models.SchedulePerson `json:"people"`
+	Busy   []ScheduleBusy          `json:"busy,omitempty"`
+}
+
+// Keep authorization, roster, privacy and schedule data in the same snapshot.
+// A locking read here would bypass the snapshot and observe later changes.
+func (r *ScheduleRepository) TeamDay(ctx context.Context, uid, pid int, ids []int, date string) (*ScheduleTeamDay, error) {
+	tx, err := r.db.BeginTxx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
 		return nil, err
 	}
-	result := []ScheduleBusy{}
+	defer tx.Rollback()
+	if err := scheduleTeamAllowed(ctx, tx, pid, uid, false); err != nil {
+		return nil, err
+	}
+	result := &ScheduleTeamDay{People: []models.SchedulePerson{}}
+	err = tx.SelectContext(ctx, &result.People, "SELECT DISTINCT u.id,COALESCE(u.nickname,'快组儿') AS name,0 AS profile_id"+scheduleTeamScope+" AND p.id=? ORDER BY (u.id=?) DESC,u.id LIMIT 200", pid, uid)
+	if err != nil {
+		return nil, err
+	}
 	for _, id := range ids {
-		if err := scheduleTeamAllowed(ctx, r.db, pid, id); err != nil {
+		if err := scheduleTeamAllowed(ctx, tx, pid, id, false); err != nil {
 			return nil, err
 		}
-		p, err := r.Privacy(ctx, id)
+		p, err := schedulePrivacy(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}
-		items, err := r.List(ctx, id, date, date)
+		items, err := listSchedules(ctx, tx, id, date, date)
 		if err != nil {
 			return nil, err
 		}
@@ -268,7 +279,10 @@ func (r *ScheduleRepository) TeamBusy(ctx context.Context, uid, pid int, ids []i
 				items[i].Notes = ""
 			}
 		}
-		result = append(result, ScheduleBusy{id, items, details})
+		result.Busy = append(result.Busy, ScheduleBusy{id, items, details})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -407,7 +421,7 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 		}
 		ids = []int{uid, share.OwnerID}
 	} else {
-		if err = scheduleTeamAllowed(ctx, tx, pid, uid); err != nil {
+		if err = scheduleTeamAllowed(ctx, tx, pid, uid, true); err != nil {
 			return result, err
 		}
 		found := false
@@ -420,7 +434,7 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 			if id == uid {
 				found = true
 			}
-			if err = scheduleTeamAllowed(ctx, tx, pid, id); err != nil {
+			if err = scheduleTeamAllowed(ctx, tx, pid, id, true); err != nil {
 				return result, err
 			}
 		}

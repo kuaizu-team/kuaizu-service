@@ -34,7 +34,7 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	ctx := context.Background()
 	repo := NewScheduleRepository(db)
 	exec := func(q string, args ...any) { t.Helper(); _, err := db.Exec(q, args...); check(err) }
-	exec("INSERT INTO user(id,nickname,user_status) VALUES(1,'甲',0),(2,'乙',0)")
+	exec("INSERT INTO user(id,nickname,user_status,openid) VALUES(1,'甲',0,'schedule-test-1'),(2,'乙',0,'schedule-test-2')")
 	// Partial privacy updates must preserve omitted fields, including explicit false.
 	on, off := true, false
 	checkPrivacy := func(details, contacts *bool, expected models.SchedulePrivacy) {
@@ -165,8 +165,22 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	grant(1, ScheduleReminder)
 	grant(1, ScheduleReminder)
 	grant(2, ScheduleReminder)
+	// The next periodic scan would be too late. Only this user's course is due.
+	clock := "10:00"
+	for _, uid := range []int{1, 2} {
+		_, _, err := repo.Import(ctx, uid, []models.Schedule{{Title: "课程", Date: "2026-12-15", Time: &clock}})
+		check(err)
+	}
+	imported, err := repo.DueImportedReminders(ctx, 1, "2026-12-15 09:59:45")
+	check(err)
+	var course int64
+	check(db.Get(&course, "SELECT id FROM user_schedule WHERE user_id=1 AND import_key IS NOT NULL"))
+	if len(imported) != 1 || imported[0] != course {
+		t.Fatalf("unexpected immediate import reminders: %v", imported)
+	}
 	date, start, end := "2026-12-13", "00:10", "01:00"
 	item := models.Schedule{Title: "见面", Date: date, Time: &start, EndDate: &date, EndTime: &end}
+	var booking int64
 	for _, kind := range []string{"day", "calendar"} {
 		share, err := repo.Share(ctx, 1, kind, date, 0, "", false)
 		check(err)
@@ -175,8 +189,11 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		}
 		result, err := repo.CreateJoint(ctx, 2, 0, share.Token, "same-request-key", nil, item, true)
 		check(err)
-		if kind == "day" && result.BookingDelivery == 0 {
-			t.Fatal("missing booking")
+		if kind == "day" {
+			booking = result.BookingDelivery
+			if booking == 0 {
+				t.Fatal("missing booking")
+			}
 		}
 		if kind == "calendar" && !result.Existing {
 			t.Fatal("duplicate joint")
@@ -203,6 +220,24 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if len(ids) != 2 {
 		t.Fatal(ids)
 	}
+	// Suspension can happen after the scan or after a booking was already queued.
+	var first int64
+	check(db.Get(&first, "SELECT id FROM user_schedule WHERE user_id=1 AND joint_id IS NOT NULL"))
+	for _, status := range []int{models.UserStatusBanned, models.UserStatusGraduated} {
+		exec("UPDATE user SET user_status=? WHERE id=1", status)
+		visible, err := repo.DueReminders(ctx, now)
+		check(err)
+		delivery, err := repo.QueueDueReminder(ctx, first, now)
+		check(err)
+		remaining, err := repo.ReminderCounts(ctx, 1)
+		check(err)
+		data, err := repo.CurrentReminderData(ctx, booking, ScheduleBooking, map[string]string{"title": item.Title})
+		check(err)
+		if len(visible) != 1 || visible[0] == first || delivery != 0 || remaining[ScheduleReminder] != 2 || data != nil {
+			t.Fatalf("status %d: inactive recipient scanned, charged or sent a reminder", status)
+		}
+	}
+	exec("UPDATE user SET user_status=0 WHERE id=1")
 	for _, id := range ids {
 		delivery, err := repo.QueueDueReminder(ctx, id, now)
 		check(err)
@@ -253,10 +288,10 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		if len(teams) != 0 {
 			t.Error("ineligible team listed")
 		}
-		if _, err := repo.TeamPeople(ctx, 1, 7); !errors.Is(err, ErrScheduleAccess) {
+		if _, err := repo.TeamDay(ctx, 1, 7, nil, ""); !errors.Is(err, ErrScheduleAccess) {
 			t.Errorf("ineligible viewer listed members: %v", err)
 		}
-		if _, err := repo.TeamBusy(ctx, 2, 7, []int{1}, date); !errors.Is(err, ErrScheduleAccess) {
+		if _, err := repo.TeamDay(ctx, 2, 7, []int{1}, date); !errors.Is(err, ErrScheduleAccess) {
 			t.Errorf("ineligible team returned schedules: %v", err)
 		}
 		if _, err := repo.CreateJoint(ctx, 2, 7, "", "restricted-team-key", []int{1, 2}, item, true); !errors.Is(err, ErrScheduleAccess) {
@@ -264,9 +299,9 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		}
 	}
 	denyTeam() // Directly adding a person does not confirm their membership.
-	people, err := repo.TeamPeople(ctx, 2, 7)
+	team, err := repo.TeamDay(ctx, 2, 7, nil, "")
 	check(err)
-	if len(people) != 1 || people[0].ID != 2 {
+	if len(team.People) != 1 || team.People[0].ID != 2 {
 		t.Error("unconfirmed member listed")
 	}
 	exec("INSERT INTO project_application VALUES (7,1,3,'2026-11-01')")
@@ -289,9 +324,9 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	exec("UPDATE project_member_removal SET removed_at='2026-11-02 00:00:01'")
 	denyTeam() // The application and database clocks can straddle a second.
 	exec("UPDATE olive_branch_record SET admitted_at='2026-11-03'")
-	people, err = repo.TeamPeople(ctx, 1, 7)
+	team, err = repo.TeamDay(ctx, 1, 7, nil, "")
 	check(err)
-	if len(people) != 2 {
+	if len(team.People) != 2 {
 		t.Fatal("confirmed invitation missing")
 	}
 
@@ -325,12 +360,12 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		if _, err := repo.CreateJoint(ctx, 2, 0, calendar.Token, "inactive-owner-key", nil, item, true); !errors.Is(err, ErrScheduleAccess) {
 			t.Errorf("status %d: booking allowed: %v", status, err)
 		}
-		people, err := repo.TeamPeople(ctx, 2, 7)
+		team, err := repo.TeamDay(ctx, 2, 7, nil, "")
 		check(err)
-		if len(people) != 1 || people[0].ID != 2 {
+		if len(team.People) != 1 || team.People[0].ID != 2 {
 			t.Errorf("status %d: inactive participant listed", status)
 		}
-		if _, err := repo.TeamBusy(ctx, 2, 7, []int{1}, draft.Date); !errors.Is(err, ErrScheduleAccess) {
+		if _, err := repo.TeamDay(ctx, 2, 7, []int{1}, draft.Date); !errors.Is(err, ErrScheduleAccess) {
 			t.Errorf("status %d: team schedules accessible: %v", status, err)
 		}
 		if _, err := repo.CreateJoint(ctx, 2, 7, "", "inactive-team-key", []int{1, 2}, item, true); !errors.Is(err, ErrScheduleAccess) {

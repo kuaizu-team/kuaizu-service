@@ -79,7 +79,7 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	send := func(key string, attempt int, rows *sqlmock.Rows) error {
 		mock.ExpectQuery("FROM msg_template_config").WithArgs(key).WillReturnRows(sqlmock.NewRows([]string{"template_id", "content_json"}).
 			AddRow("test-template", `{"title":"thing1","remark":"thing2","start":"time3","end":"time4"}`))
-		mock.ExpectQuery("FROM schedule_reminder_event e JOIN user_schedule s.*s.completed=0 AND e.slot=").WillReturnRows(rows)
+		mock.ExpectQuery("FROM schedule_reminder_event e JOIN user_schedule s.*JOIN user u ON u.id=s.user_id AND u.user_status=0.*s.completed=0 AND e.slot=").WillReturnRows(rows)
 		_, err := s.deliverSubscribeMsg(t.Context(), 7, key, queued, "", &models.WxSubscribeDelivery{ID: 12, UserID: 7, AttemptCount: attempt})
 		return err
 	}
@@ -87,7 +87,9 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	require.NoError(t, send(repository.ScheduleReminder, 2, sqlmock.NewRows(columns).AddRow("新标题", "  新备注 ", false, "09:00", "10:30")))
 	require.NoError(t, send(repository.ScheduleReminder, 1, sqlmock.NewRows(columns).AddRow("全天", "", true, nil, nil)))
 	require.NoError(t, send(repository.ScheduleBooking, 1, sqlmock.NewRows(columns).AddRow("预约", "", false, "09:00", "10:30")))
-	require.ErrorAs(t, send(repository.ScheduleReminder, 3, sqlmock.NewRows(columns)), &permanentSubscribeDeliveryError{})
+	for _, key := range []string{repository.ScheduleReminder, repository.ScheduleBooking} {
+		require.ErrorAs(t, send(key, 2, sqlmock.NewRows(columns)), &permanentSubscribeDeliveryError{})
+	}
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.Equal(t, 3, dispatch.dispatches)
 	require.Len(t, sent, 3)

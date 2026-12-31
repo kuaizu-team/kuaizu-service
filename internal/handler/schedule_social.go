@@ -162,6 +162,9 @@ func (s *Server) scheduleCopyShare(c echo.Context) error {
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
+	if result.ID > 0 && !result.Existing && s.svc != nil && s.svc.Message != nil {
+		s.svc.Message.DispatchScheduleReminder(result.ID)
+	}
 	return Success(c, result)
 }
 func (s *Server) scheduleTeams(c echo.Context) error {
@@ -176,34 +179,27 @@ func (s *Server) scheduleTeam(c echo.Context) error {
 	if pid <= 0 {
 		return BadRequest(c, "项目无效")
 	}
-	ctx := c.Request().Context()
-	uid := GetUserID(c)
-	people, err := s.scheduleRepo().TeamPeople(ctx, uid, pid)
-	if err != nil {
-		return scheduleSocialError(c, err)
-	}
-	if c.QueryParam("users") == "" {
-		return Success(c, map[string]interface{}{"people": people})
-	}
-	parts := strings.Split(c.QueryParam("users"), ",")
-	if len(parts) > 20 || !scheduleSocialDate(c.QueryParam("date")) {
-		return BadRequest(c, "最多选择20人及有效日期")
-	}
-	ids := []int{}
-	seen := map[int]bool{}
-	for _, part := range parts {
-		id, err := strconv.Atoi(part)
-		if err != nil || id <= 0 || seen[id] {
-			return BadRequest(c, "参与人无效")
+	var ids []int
+	if users := c.QueryParam("users"); users != "" {
+		parts := strings.Split(users, ",")
+		if len(parts) > 20 || !scheduleSocialDate(c.QueryParam("date")) {
+			return BadRequest(c, "最多选择20人及有效日期")
 		}
-		seen[id] = true
-		ids = append(ids, id)
+		seen := map[int]bool{}
+		for _, part := range parts {
+			id, err := strconv.Atoi(part)
+			if err != nil || id <= 0 || seen[id] {
+				return BadRequest(c, "参与人无效")
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
 	}
-	busy, err := s.scheduleRepo().TeamBusy(ctx, uid, pid, ids, c.QueryParam("date"))
+	day, err := s.scheduleRepo().TeamDay(c.Request().Context(), GetUserID(c), pid, ids, c.QueryParam("date"))
 	if err != nil {
 		return scheduleSocialError(c, err)
 	}
-	return Success(c, map[string]interface{}{"people": people, "busy": busy})
+	return Success(c, day)
 }
 func (s *Server) scheduleJointCreate(c echo.Context) error {
 	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64*1024)

@@ -12,6 +12,7 @@ import (
 	"github.com/kuaizu-team/kuaizu-service/internal/models"
 	"regexp"
 	"testing"
+	"time"
 )
 
 func socialMock(t *testing.T) (*ScheduleRepository, sqlmock.Sqlmock) {
@@ -165,29 +166,46 @@ func TestDayShareRejectsMultiDayJointBeforeConflictCheck(t *testing.T) {
 
 func TestScheduleTeamAuthorizationAndBusyRedaction(t *testing.T) {
 	r, m := socialMock(t)
-	ctx := context.Background()
-	allowed := func(uid int, yes bool) {
-		m.ExpectQuery("SELECT EXISTS.*project p.*user_status=0").WithArgs(uid, 3).WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(yes))
+	// A query accidentally issued outside the transaction cannot borrow a second connection.
+	r.db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	roster := func() {
+		m.ExpectQuery("SELECT DISTINCT u.id,.*project p").WithArgs(3, 7).WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(7, "自己").AddRow(8, "成员"))
 	}
+	allowed := func(uid int, yes bool) {
+		m.ExpectQuery("SELECT EXISTS.*project p.*user_status=0.*p.id=\\?\\)$").WithArgs(uid, 3).WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(yes))
+	}
+	m.ExpectBegin()
 	allowed(7, false)
-	if _, err := r.TeamBusy(ctx, 7, 3, []int{8}, "2026-11-17"); err != ErrScheduleAccess {
+	m.ExpectRollback()
+	if _, err := r.TeamDay(ctx, 7, 3, []int{8}, "2026-11-17"); err != ErrScheduleAccess {
 		t.Fatal("outsider allowed")
 	}
+	m.ExpectBegin()
 	allowed(7, true)
+	roster()
 	allowed(8, false)
-	if _, err := r.TeamBusy(ctx, 7, 3, []int{8}, "2026-11-17"); err != ErrScheduleAccess {
+	m.ExpectRollback()
+	if _, err := r.TeamDay(ctx, 7, 3, []int{8}, "2026-11-17"); err != ErrScheduleAccess {
 		t.Fatal("removed target allowed")
 	}
+	m.ExpectBegin()
 	allowed(7, true)
+	roster()
 	allowed(8, true)
 	m.ExpectQuery("SELECT team_details,member_contacts").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"team_details", "member_contacts"}).AddRow(false, false))
 	m.ExpectQuery("SELECT .* FROM user_schedule WHERE user_id=").WithArgs(8, "2026-11-17", "2026-11-17", "2026-11-17", "2026-11-17").WillReturnRows(sqlmock.NewRows([]string{"id", "title", "date", "all_day", "time", "location", "notes", "completed", "joint_id", "created_by", "participant_count"}).AddRow(9, "隐私标题", "2026-11-17", false, "09:00", "隐私地址", "隐私备注", true, 42, 8, 3))
-	busy, err := r.TeamBusy(ctx, 7, 3, []int{8}, "2026-11-17")
+	m.ExpectCommit()
+	day, err := r.TeamDay(ctx, 7, 3, []int{8}, "2026-11-17")
 	if err != nil {
 		t.Fatal(err)
 	}
-	item := busy[0].Items[0]
-	if busy[0].Details || item.Title != "忙碌" || item.Location != "" || item.Notes != "" || item.ID != 0 || item.JointID != nil || item.CreatedBy != nil || item.Completed {
+	if len(day.People) != 2 || len(day.Busy) != 1 {
+		t.Fatalf("incomplete team day: %+v", day)
+	}
+	item := day.Busy[0].Items[0]
+	if day.Busy[0].Details || item.Title != "忙碌" || item.Location != "" || item.Notes != "" || item.ID != 0 || item.JointID != nil || item.CreatedBy != nil || item.Completed {
 		t.Fatalf("private data leaked: %+v", item)
 	}
 	if err = m.ExpectationsWereMet(); err != nil {
