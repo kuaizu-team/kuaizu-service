@@ -64,6 +64,13 @@ func reminderData(item models.Schedule) map[string]string {
 	return map[string]string{"title": reminderText(item.Title, "日程"), "start": start, "end": end, "remark": remark}
 }
 
+// The quota row serializes reservations, refunds and rejections. Use the newest
+// unspent grant so a late refusal can distinguish spent top-ups from unused ones.
+const reminderGrants = ` FROM wx_subscribe_status_history h
+ JOIN schedule_reminder_quota q ON q.user_id=h.user_id AND q.biz_key=h.biz_key AND h.id>q.rejected_through
+ LEFT JOIN schedule_reminder_event e ON e.grant_id=h.id AND e.refunded=0
+ WHERE h.user_id=? AND h.biz_key=? AND h.source='client_sync' AND h.result='accept'`
+
 // Reserve one grant, the unique occurrence and its durable outbox entry atomically.
 func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item models.Schedule, creator int) (int64, error) {
 	key := ScheduleReminder
@@ -96,7 +103,11 @@ func queueScheduleReminder(ctx context.Context, tx *sqlx.Tx, uid int, item model
 	if err != nil {
 		return 0, err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_event(schedule_id,biz_key,slot,delivery_id) VALUES(?,?,?,?)", item.ID, key, reminderSlot(item), id)
+	var grantID int64
+	if err := tx.GetContext(ctx, &grantID, "SELECT COALESCE(MAX(h.id),0)"+reminderGrants+" AND e.delivery_id IS NULL", uid, key); err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_event(schedule_id,biz_key,slot,delivery_id,grant_id) VALUES(?,?,?,?,?)", item.ID, key, reminderSlot(item), id, grantID)
 	return id, err
 }
 
@@ -134,7 +145,8 @@ func (r *ScheduleRepository) DueReminders(ctx context.Context, now string) ([]in
 	for _, id := range failed {
 		if _, err := r.db.ExecContext(ctx, `UPDATE schedule_reminder_event e JOIN wx_subscribe_delivery d ON d.id=e.delivery_id
  JOIN schedule_reminder_quota q ON q.user_id=d.user_id AND q.biz_key=e.biz_key
- SET e.refunded=1,q.remaining=q.remaining+1 WHERE e.delivery_id=? AND e.refunded=0 AND d.status='FAILED'`, id); err != nil {
+ SET e.refunded=1,q.remaining=q.remaining+IF(q.rejected_through=0 OR e.grant_id>q.rejected_through,1,0)
+ WHERE e.delivery_id=? AND e.refunded=0 AND d.status='FAILED'`, id); err != nil {
 			return nil, err
 		}
 	}
@@ -178,7 +190,8 @@ func (r *ScheduleRepository) CancelUndispatchedReminder(ctx context.Context, id 
 	res, err := tx.ExecContext(ctx, `UPDATE wx_subscribe_delivery d
  JOIN schedule_reminder_event e ON e.delivery_id=d.id AND e.biz_key=d.biz_key
  JOIN schedule_reminder_quota q ON q.user_id=d.user_id AND q.biz_key=d.biz_key
- SET d.status='FAILED',d.template_id=?,d.last_errcode=NULL,d.last_errmsg=?,q.remaining=q.remaining+1
+ SET d.status='FAILED',d.template_id=?,d.last_errcode=NULL,d.last_errmsg=?,
+ q.remaining=q.remaining+IF(q.rejected_through=0 OR e.grant_id>q.rejected_through,1,0)
  WHERE d.id=? AND d.attempt_count=? AND d.status='PREPARING' AND d.biz_key=? AND e.refunded=0`, templateID, reason, id, attempt, ScheduleReminder)
 	if err != nil {
 		return err
@@ -203,6 +216,8 @@ func (r *ScheduleRepository) CurrentReminderData(ctx context.Context, id int64, 
   WHERE h.user_id=s.user_id AND h.biz_key=e.biz_key AND h.source='client_sync' AND h.result='accept') AS grant_id
  FROM schedule_reminder_event e JOIN user_schedule s ON s.id=e.schedule_id
  JOIN user u ON u.id=s.user_id AND u.user_status=0
+ JOIN schedule_reminder_quota q ON q.user_id=s.user_id AND q.biz_key=e.biz_key
+ AND (q.rejected_through=0 OR e.grant_id>q.rejected_through)
  WHERE e.delivery_id=? AND e.biz_key=? AND s.completed=0 AND e.slot=` + reminderSlotSQL
 	args := []any{id, key}
 	if key == ScheduleReminder {

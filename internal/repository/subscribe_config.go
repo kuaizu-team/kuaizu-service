@@ -92,14 +92,17 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 
 	// Serialize with client_sync on the same subscription row. A delayed 43101
 	// cannot revoke grants accepted after this send started, even in the same second.
-	var newer int64
+	var newer, available int64
 	if source == "wechat_send" && result == "reject" && (config.BizKey == ScheduleReminder || config.BizKey == ScheduleBooking) {
 		var id int64
 		if err := tx.GetContext(ctx, &id, "SELECT id FROM subscribe WHERE user_id=? AND biz_key=? FOR UPDATE", config.UserID, config.BizKey); err != nil && err != sql.ErrNoRows {
 			return err
 		}
-		if err := tx.GetContext(ctx, &newer, `SELECT COUNT(*) FROM wx_subscribe_status_history
- WHERE user_id=? AND biz_key=? AND source='client_sync' AND result='accept' AND id>?`, config.UserID, config.BizKey, config.GrantID); err != nil {
+		// Lock before taking the read snapshot so concurrent debits cannot be missed.
+		if err := tx.GetContext(ctx, &id, "SELECT rejected_through FROM schedule_reminder_quota WHERE user_id=? AND biz_key=? FOR UPDATE", config.UserID, config.BizKey); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*),COUNT(*)-COUNT(e.delivery_id)"+reminderGrants+" AND h.id>?", config.UserID, config.BizKey, config.GrantID).Scan(&newer, &available); err != nil {
 			return err
 		}
 	}
@@ -125,7 +128,8 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 		if source == "client_sync" && result == "accept" {
 			_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_quota(user_id,biz_key,remaining) VALUES(?,?,1) ON DUPLICATE KEY UPDATE remaining=remaining+1", config.UserID, config.BizKey)
 		} else if source == "wechat_send" && result == "reject" {
-			_, err = tx.ExecContext(ctx, "UPDATE schedule_reminder_quota SET remaining=LEAST(remaining,?) WHERE user_id=? AND biz_key=?", newer, config.UserID, config.BizKey)
+			_, err = tx.ExecContext(ctx, `UPDATE schedule_reminder_quota SET remaining=LEAST(remaining,?),
+ rejected_through=GREATEST(rejected_through,?) WHERE user_id=? AND biz_key=?`, available, config.GrantID, config.UserID, config.BizKey)
 		}
 		if err != nil {
 			return err

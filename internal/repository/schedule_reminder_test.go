@@ -432,13 +432,61 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	if counts[ScheduleBooking] != 1 || latest == nil || latest.Status != models.SubscribeStatusAccept {
 		t.Fatal("late refusal erased new grant", counts, latest)
 	}
-	_, reject.GrantID, err = repo.CurrentReminderData(ctx, booking, ScheduleBooking, nil)
+	book := func(key string) int64 {
+		t.Helper()
+		result, err := repo.CreateJoint(ctx, 2, 0, calendar.Token, key, nil, item, true)
+		check(err)
+		if result.BookingDelivery == 0 {
+			t.Fatal("missing delivery", key)
+		}
+		return result.BookingDelivery
+	}
+	held := book("held-before-refusal")
+	grant(1, ScheduleBooking)
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, held, ScheduleBooking, nil)
 	check(err)
 	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
 	counts, err = repo.ReminderCounts(ctx, 1)
 	check(err)
 	if counts[ScheduleBooking] != 0 {
 		t.Fatal("current refusal did not clear stale grants", counts)
+	}
+	// Two stale grants: A has started dispatch, then B spends a fresh grant.
+	// A's delayed rejection must not leave the other stale grant available.
+	grant(1, ScheduleBooking)
+	grant(1, ScheduleBooking)
+	a := book("late-refusal-first")
+	_, reject.GrantID, err = repo.CurrentReminderData(ctx, a, ScheduleBooking, nil)
+	check(err)
+	grant(1, ScheduleBooking)
+	b := book("late-refusal-second")
+	exec("UPDATE wx_subscribe_delivery SET status='SENT' WHERE id=?", b)
+	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if counts[ScheduleBooking] != 0 {
+		t.Fatal("late refusal counted a spent grant", counts)
+	}
+	// A failure of an older reservation must not restore a revoked grant.
+	grant(1, ScheduleBooking)
+	check(configs.UpsertWithHistory(ctx, reject, "test", "reject", "wechat_send"))
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if counts[ScheduleBooking] != 1 {
+		t.Fatal("repeated old refusal lost a later grant", counts)
+	}
+	data, _, err := repo.CurrentReminderData(ctx, held, ScheduleBooking, map[string]string{"title": "old"})
+	check(err)
+	if data != nil {
+		t.Fatal("revoked pending reminder could spend a new grant")
+	}
+	exec("UPDATE wx_subscribe_delivery SET status='FAILED' WHERE id=?", held)
+	_, err = repo.DueReminders(ctx, now)
+	check(err)
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if counts[ScheduleBooking] != 1 {
+		t.Fatal("revoked grant refunded", counts)
 	}
 	day, err := repo.Share(ctx, 1, "day", "2028-12-31", 0, "", false)
 	check(err)
