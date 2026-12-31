@@ -150,21 +150,32 @@ func scheduleAccessError(err error) error {
 	return err
 }
 func (r *ScheduleRepository) ViewShare(ctx context.Context, token, date string) (models.ScheduleShare, []models.Schedule, error) {
-	share, err := scheduleShare(ctx, r.db, token, false)
+	// A revoked link must never reveal calendar entries added after revocation.
+	tx, err := r.db.BeginTxx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return models.ScheduleShare{}, nil, err
+	}
+	defer tx.Rollback()
+	share, err := scheduleShare(ctx, tx, token, false)
 	if err != nil {
 		return share, nil, err
 	}
 	items := []models.Schedule{}
 	if share.Kind == "item" {
 		var item models.Schedule
-		err = json.Unmarshal([]byte(share.Payload), &item)
+		if err := json.Unmarshal([]byte(share.Payload), &item); err != nil {
+			return share, nil, err
+		}
 		items = append(items, item)
 	} else {
 		if share.Kind == "day" {
 			date = share.Date
 		}
-		items, err = r.List(ctx, share.OwnerID, date, date)
-		if err == nil && len(items) > 2000 {
+		items, err = listSchedules(ctx, tx, share.OwnerID, date, date)
+		if err != nil {
+			return share, nil, err
+		}
+		if len(items) > 2000 {
 			return share, nil, fmt.Errorf("%w: 当天日程过多，暂无法分享查看", ErrScheduleRule)
 		}
 		// Do not expose participants, completion or internal IDs through a calendar link.
@@ -181,7 +192,10 @@ func (r *ScheduleRepository) ViewShare(ctx context.Context, token, date string) 
 			items[i].Completed = false
 		}
 	}
-	return share, items, err
+	if err := tx.Commit(); err != nil {
+		return share, nil, err
+	}
+	return share, items, nil
 }
 
 type ScheduleTeam struct {
@@ -524,20 +538,22 @@ func (r *ScheduleRepository) CreateJoint(ctx context.Context, uid, pid int, toke
 	return result, tx.Commit()
 }
 func (r *ScheduleRepository) JointPeople(ctx context.Context, uid int, jid int64) ([]models.SchedulePerson, error) {
-	var found int
-	err := r.db.GetContext(ctx, &found, `SELECT user_id FROM user_schedule WHERE joint_id=? AND user_id=?`, jid, uid)
-	if err != nil {
-		return nil, scheduleAccessError(err)
-	}
 	people := []models.SchedulePerson{}
-	err = r.db.SelectContext(ctx, &people, `SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,
+	err := r.db.SelectContext(ctx, &people, `SELECT u.id,COALESCE(u.nickname,'快组儿') AS name,
 		COALESCE((SELECT id FROM talent_profile WHERE user_id=u.id LIMIT 1),0) AS profile_id,
 		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.phone,'') ELSE '' END AS phone,
 		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.wechat_id,'') ELSE '' END AS wechat,
 		CASE WHEN u.user_status=0 AND COALESCE(p.member_contacts,1)=1 THEN COALESCE(u.email,'') ELSE '' END AS email
 		FROM user_schedule s JOIN user u ON u.id=s.user_id LEFT JOIN schedule_privacy p ON p.user_id=u.id
-		WHERE s.joint_id=? ORDER BY u.id`, jid)
-	return people, err
+		WHERE s.joint_id=? AND EXISTS (SELECT 1 FROM user_schedule mine WHERE mine.joint_id=s.joint_id AND mine.user_id=?)
+		ORDER BY u.id`, jid, uid)
+	if err != nil {
+		return nil, err
+	}
+	if len(people) == 0 {
+		return nil, ErrScheduleAccess
+	}
+	return people, nil
 }
 
 // Creator cancellation removes all copies atomically; another participant only leaves their own copy.

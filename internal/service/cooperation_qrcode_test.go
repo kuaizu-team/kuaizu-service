@@ -50,7 +50,7 @@ func TestQRCodeExpiryIsServerOwnedAndCannotBeRenewedByResaving(t *testing.T) {
 				expiry = time.Now().Add(-time.Hour)
 			}
 			contacts := []models.CooperationContact{{Type: "wechat_group", Value: models.CooperationQRPrefix + "test.png", ExpiresAt: &fake, ImageURL: "https://untrusted.invalid/image"}}
-			query := m.ExpectQuery(`SELECT expires_at FROM campus_cooperation_image WHERE object_key=\? AND cooperation_id=\? FOR UPDATE`).WithArgs(contacts[0].Value, int64(9))
+			query := m.ExpectQuery(`SELECT expires_at FROM campus_cooperation_image WHERE object_key=CAST\(\? AS BINARY\) AND cooperation_id=\? FOR UPDATE`).WithArgs(contacts[0].Value, int64(9))
 			if mode == "foreign" {
 				query.WillReturnRows(sqlmock.NewRows([]string{"expires_at"}))
 			} else {

@@ -111,9 +111,13 @@ const dueReminderIDs = `SELECT s.id FROM schedule_reminder_quota q JOIN user_sch
  WHERE q.biz_key=? AND q.remaining>0 AND ` + reminderDue + " AND " + unqueuedReminder
 const reminderOrder = ` ORDER BY s.schedule_date,IF(s.all_day=1,'08:00:00',s.schedule_time),s.id LIMIT 200`
 
-func (r *ScheduleRepository) DueImportedReminders(ctx context.Context, uid int, now string) ([]int64, error) {
+func (r *ScheduleRepository) DueUserReminders(ctx context.Context, uid int, now string, importedOnly bool) ([]int64, error) {
+	query := dueReminderIDs + " AND q.user_id=?"
+	if importedOnly {
+		query += " AND s.import_key IS NOT NULL"
+	}
 	var ids []int64
-	err := r.db.SelectContext(ctx, &ids, dueReminderIDs+" AND q.user_id=? AND s.import_key IS NOT NULL"+reminderOrder,
+	err := r.db.SelectContext(ctx, &ids, query+reminderOrder,
 		ScheduleReminder, now, now, now, now, now, now, uid)
 	return ids, err
 }
@@ -158,6 +162,31 @@ func (r *ScheduleRepository) QueueDueReminder(ctx context.Context, id int64, now
 		return 0, err
 	}
 	return delivery, tx.Commit()
+}
+
+// Release both the grant and the slot only for a confirmed pre-dispatch cancellation.
+// Keep the failed delivery for audit. Other failures keep their slot to bound retries.
+func (r *ScheduleRepository) CancelUndispatchedReminder(ctx context.Context, id int64, attempt int, templateID, reason string) error {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE wx_subscribe_delivery d
+ JOIN schedule_reminder_event e ON e.delivery_id=d.id AND e.biz_key=d.biz_key
+ JOIN schedule_reminder_quota q ON q.user_id=d.user_id AND q.biz_key=d.biz_key
+ SET d.status='FAILED',d.template_id=?,d.last_errcode=NULL,d.last_errmsg=?,q.remaining=q.remaining+1
+ WHERE d.id=? AND d.attempt_count=? AND d.status='PREPARING' AND d.biz_key=? AND e.refunded=0`, templateID, reason, id, attempt, ScheduleReminder)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM schedule_reminder_event WHERE delivery_id=?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ScheduleNow() string {

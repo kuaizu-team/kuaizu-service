@@ -165,18 +165,27 @@ func TestScheduleReminderMySQL(t *testing.T) {
 	grant(1, ScheduleReminder)
 	grant(1, ScheduleReminder)
 	grant(2, ScheduleReminder)
-	// The next periodic scan would be too late. Only this user's course is due.
+	// The next periodic scan would be too late. Import is scoped to courses,
+	// while a manual grant also covers the same user's non-imported item.
 	clock := "10:00"
 	for _, uid := range []int{1, 2} {
 		_, _, err := repo.Import(ctx, uid, []models.Schedule{{Title: "课程", Date: "2026-12-15", Time: &clock}})
 		check(err)
 	}
-	imported, err := repo.DueImportedReminders(ctx, 1, "2026-12-15 09:59:45")
+	manual := models.Schedule{Title: "个人安排", Date: "2026-12-15", Time: &clock}
+	_, err = repo.Create(ctx, 1, &manual, "")
+	check(err)
+	imported, err := repo.DueUserReminders(ctx, 1, "2026-12-15 09:59:45", true)
 	check(err)
 	var course int64
 	check(db.Get(&course, "SELECT id FROM user_schedule WHERE user_id=1 AND import_key IS NOT NULL"))
 	if len(imported) != 1 || imported[0] != course {
 		t.Fatalf("unexpected immediate import reminders: %v", imported)
+	}
+	due, err := repo.DueUserReminders(ctx, 1, "2026-12-15 09:59:45", false)
+	check(err)
+	if len(due) != 2 || due[0] != course || due[1] != manual.ID {
+		t.Fatalf("unexpected reminders after manual grant: %v", due)
 	}
 	date, start, end := "2026-12-13", "00:10", "01:00"
 	item := models.Schedule{Title: "见面", Date: date, Time: &start, EndDate: &date, EndTime: &end}
@@ -249,6 +258,36 @@ func TestScheduleReminderMySQL(t *testing.T) {
 		if again != 0 {
 			t.Fatal("duplicate")
 		}
+	}
+	// Only a confirmed cancellation before dispatch releases the original slot.
+	var pending int64
+	check(db.Get(&pending, "SELECT delivery_id FROM schedule_reminder_event WHERE schedule_id=? AND biz_key=?", first, ScheduleReminder))
+	cancelReminder := func(attempt int) {
+		check(repo.CancelUndispatchedReminder(ctx, pending, attempt, "template", "schedule no longer due"))
+	}
+	for _, state := range []string{"UNKNOWN", "SENT", "DISPATCHING", "PREPARING"} {
+		exec("UPDATE wx_subscribe_delivery SET status=?,attempt_count=2 WHERE id=?", state, pending)
+		if state == "PREPARING" {
+			cancelReminder(1)
+		} else {
+			cancelReminder(2)
+		}
+		again, err := repo.QueueDueReminder(ctx, first, now)
+		check(err)
+		if again != 0 {
+			t.Fatalf("released a protected occurrence in state %s", state)
+		}
+	}
+	check(repo.Complete(ctx, 1, first, true))
+	cancelReminder(2)
+	cancelReminder(2)
+	check(repo.Complete(ctx, 1, first, false))
+	reopened, err := repo.QueueDueReminder(ctx, first, now)
+	check(err)
+	counts, err = repo.ReminderCounts(ctx, 1)
+	check(err)
+	if reopened == 0 || reopened == pending || counts[ScheduleReminder] != 1 {
+		t.Fatal("invalid slot or quota after reopening", reopened, counts)
 	}
 	exec("UPDATE wx_subscribe_delivery SET status='FAILED' WHERE user_id=1 AND biz_key=?", ScheduleReminder)
 	exec("INSERT INTO user_schedule(user_id,title,schedule_date,all_day,notes,completed) VALUES(1,'全天',?,1,'',0),(1,'完成',?,1,'',1)", date, date)

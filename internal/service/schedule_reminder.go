@@ -30,14 +30,18 @@ func (s *MessageService) StartScheduleReminders(ctx context.Context) {
 	}()
 }
 
-// One bounded scan per committed import, including items starting before the next tick.
 func (s *MessageService) DispatchImportedReminders(uid int) {
+	s.dispatchUserReminders(uid, true)
+}
+
+// One bounded scan per committed import or manual subscription.
+func (s *MessageService) dispatchUserReminders(uid int, importedOnly bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		ids, err := repository.NewScheduleRepository(s.repo.DB()).DueImportedReminders(ctx, uid, repository.ScheduleNow())
+		ids, err := repository.NewScheduleRepository(s.repo.DB()).DueUserReminders(ctx, uid, repository.ScheduleNow(), importedOnly)
 		if err != nil {
-			log.Printf("import reminder scan: %v", err)
+			log.Printf("user reminder scan: %v", err)
 			return
 		}
 		for _, id := range ids {

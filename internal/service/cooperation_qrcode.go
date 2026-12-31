@@ -36,7 +36,8 @@ func (s *CampusCooperationService) prepareQRContacts(ctx context.Context, tx *sq
 			continue
 		}
 		var expires sql.NullTime
-		if err := tx.GetContext(ctx, &expires, `SELECT expires_at FROM campus_cooperation_image WHERE object_key=? AND cooperation_id=? FOR UPDATE`, contact.Value, id); err != nil {
+		// OSS keys are case-sensitive even when the database collation is not.
+		if err := tx.GetContext(ctx, &expires, `SELECT expires_at FROM campus_cooperation_image WHERE object_key=CAST(? AS BINARY) AND cooperation_id=? FOR UPDATE`, contact.Value, id); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrBadRequest("二维码不存在或不属于本校合作")
 			}
@@ -60,7 +61,7 @@ func (s *CampusCooperationService) prepareQRContacts(ctx context.Context, tx *sq
 		}
 		// Revoke before releasing the cooperation lock, so stale forms cannot attach
 		// an old QR while its OSS object is being removed after commit.
-		if _, err := tx.ExecContext(ctx, `UPDATE campus_cooperation_image SET expires_at=LEAST(COALESCE(expires_at,NOW()),NOW()) WHERE object_key=? AND cooperation_id=?`, contact.Value, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE campus_cooperation_image SET expires_at=LEAST(COALESCE(expires_at,NOW()),NOW()) WHERE object_key=CAST(? AS BINARY) AND cooperation_id=?`, contact.Value, id); err != nil {
 			return err
 		}
 	}
@@ -90,7 +91,7 @@ func (s *CampusCooperationService) removeReplacedQRCodes(ctx context.Context, id
 			log.Printf("[CooperationQR] replacement cleanup deferred cooperation=%d", id)
 			continue
 		}
-		if _, err := s.repo.DB().ExecContext(ctx, `DELETE FROM campus_cooperation_image WHERE object_key=? AND cooperation_id=? AND expires_at<=NOW()`, contact.Value, id); err != nil {
+		if _, err := s.repo.DB().ExecContext(ctx, `DELETE FROM campus_cooperation_image WHERE object_key=CAST(? AS BINARY) AND cooperation_id=? AND expires_at<=NOW()`, contact.Value, id); err != nil {
 			log.Printf("[CooperationQR] replacement cleanup bookkeeping failed cooperation=%d", id)
 		}
 	}

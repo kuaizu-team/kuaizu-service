@@ -32,7 +32,8 @@ func (s *Server) SyncUserSubscription(ctx echo.Context) error {
 		}
 	}
 
-	err := s.svc.Message.SyncSubscribeStatus(ctx.Request().Context(), userID, syncResults)
+	checkDue := req.CheckDueSchedules != nil && *req.CheckDueSchedules
+	err := s.svc.Message.SyncSubscribeStatus(ctx.Request().Context(), userID, syncResults, checkDue)
 	if err != nil {
 		return InternalError(ctx, "同步订阅状态失败")
 	}

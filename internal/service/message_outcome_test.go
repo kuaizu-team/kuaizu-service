@@ -88,7 +88,15 @@ func TestScheduleReminderDispatchUsesCurrentContent(t *testing.T) {
 	require.NoError(t, send(repository.ScheduleReminder, 1, sqlmock.NewRows(columns).AddRow("全天", "", true, nil, nil)))
 	require.NoError(t, send(repository.ScheduleBooking, 1, sqlmock.NewRows(columns).AddRow("预约", "", false, "09:00", "10:30")))
 	for _, key := range []string{repository.ScheduleReminder, repository.ScheduleBooking} {
-		require.ErrorAs(t, send(key, 2, sqlmock.NewRows(columns)), &permanentSubscribeDeliveryError{})
+		err := send(key, 2, sqlmock.NewRows(columns))
+		require.ErrorAs(t, err, &permanentSubscribeDeliveryError{})
+		if key == repository.ScheduleReminder {
+			mock.ExpectBegin()
+			mock.ExpectExec("UPDATE wx_subscribe_delivery d .*d.status='PREPARING'").WithArgs("test-template", err.Error(), 12, 2, key).WillReturnResult(sqlmock.NewResult(0, 2))
+			mock.ExpectExec("DELETE FROM schedule_reminder_event WHERE delivery_id=").WithArgs(12).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectCommit()
+			s.finishSubscribeDelivery(&models.WxSubscribeDelivery{ID: 12, BizKey: key, AttemptCount: 2}, "test-template", err)
+		}
 	}
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.Equal(t, 3, dispatch.dispatches)

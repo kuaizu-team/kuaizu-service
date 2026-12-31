@@ -228,11 +228,58 @@ func TestScheduleUserLockDistinguishesAccessFromDatabaseFailure(t *testing.T) {
 	}
 }
 
+func TestViewShareChecksAccessAndLoadsCalendarInOneSnapshot(t *testing.T) {
+	r, m := socialMock(t)
+	r.db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	link := "SELECT .* FROM schedule_share .*revoked=0.*u.user_status=0\\)$"
+	date := "2026-11-17"
+	m.ExpectBegin()
+	m.ExpectQuery(link).WithArgs("token").WillReturnError(sql.ErrNoRows)
+	m.ExpectRollback()
+	if _, items, err := r.ViewShare(ctx, "token", date); err != ErrScheduleAccess || items != nil {
+		t.Fatal("revoked share must not query schedules", err)
+	}
+	for _, kind := range []string{"calendar", "day"} {
+		requested := date
+		if kind == "day" {
+			requested = "2026-11-18"
+		}
+		m.ExpectBegin()
+		m.ExpectQuery(link).WithArgs("token").WillReturnRows(sqlmock.NewRows([]string{"owner_id", "kind", "share_date"}).AddRow(8, kind, date))
+		m.ExpectQuery("SELECT .* FROM user_schedule WHERE user_id=.*LIMIT 2001$").WithArgs(8, date, date, date, date).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "title", "joint_id", "notes", "location", "completed"}).AddRow(1, "私密", 42, "备注", "地点", true))
+		m.ExpectCommit()
+		_, items, err := r.ViewShare(ctx, "token", requested)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("%s: %v, %v", kind, items, err)
+		}
+		item := items[0]
+		if item.Title != "共同日程（忙碌）" || item.ID != 0 || item.JointID != nil || item.Notes != "" || item.Location != "" || item.Completed {
+			t.Fatalf("%s exposed joint details: %+v", kind, item)
+		}
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJointContactsRequiresCurrentParticipation(t *testing.T) {
 	r, m := socialMock(t)
-	m.ExpectQuery(regexp.QuoteMeta(`SELECT user_id FROM user_schedule WHERE joint_id=? AND user_id=?`)).WithArgs(int64(42), 7).WillReturnError(sql.ErrNoRows)
-	if _, err := r.JointPeople(context.Background(), 7, 42); err != ErrScheduleAccess {
+	query := regexp.QuoteMeta(`WHERE s.joint_id=? AND EXISTS (SELECT 1 FROM user_schedule mine WHERE mine.joint_id=s.joint_id AND mine.user_id=?)`)
+	m.ExpectQuery(query).WithArgs(int64(42), 7).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	if _, err := r.JointPeople(t.Context(), 7, 42); err != ErrScheduleAccess {
 		t.Fatal("contacts exposed to outsider")
+	}
+	m.ExpectQuery(query).WithArgs(int64(42), 8).WillReturnRows(sqlmock.NewRows([]string{"id", "phone"}).AddRow(8, "visible").AddRow(9, ""))
+	if people, err := r.JointPeople(t.Context(), 8, 42); err != nil || len(people) != 2 || people[0].Phone != "visible" || people[1].Phone != "" {
+		t.Fatal("participant roster changed", people, err)
+	}
+	failure := errors.New("query failed")
+	m.ExpectQuery(query).WithArgs(int64(42), 8).WillReturnError(failure)
+	if _, err := r.JointPeople(t.Context(), 8, 42); !errors.Is(err, failure) {
+		t.Fatal("database failure hidden", err)
 	}
 	if err := m.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

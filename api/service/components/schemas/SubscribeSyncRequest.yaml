@@ -6,6 +6,9 @@ properties:
     type: string
     pattern: "^[a-zA-Z0-9-]{16,64}$"
     description: 日程订阅一次授权对应一个标识，重传复用，其他订阅不受影响。
+  checkDueSchedules:
+    type: boolean
+    description: 仅手动补充日程提醒次数时传 true，授权同步成功后立即检查本人的到期日程。保存日程时的订阅应省略此字段。
   templates:
     type: array
     description: 模板授权结果列表
