@@ -15,6 +15,8 @@ import (
 )
 
 const smsNoticeScene = "olive_branch_sms_notice"
+const memberRemovalSmsTag = "member_removal_sms"
+const memberRemovalSmsTemplate = "MEMBER_REMOVAL_THANKS"
 
 type smsNoticeSubmitter interface {
 	SubmitSmsNotice(ctx context.Context, req messagecenter.SmsNoticeRequest) (*messagecenter.SmsNoticeResponse, error)
@@ -61,6 +63,19 @@ type SendSmsNoticeInput struct {
 
 type applicationSmsSubmitter interface {
 	SubmitApplicationSms(ctx context.Context, req messagecenter.ApplicationSmsRequest) error
+}
+
+func (s *SmsNoticeService) OrderReceipt(ctx context.Context, userID int, order *models.Order) *models.SmsDeliveryReceipt {
+	if order == nil || userID <= 0 || order.UserID != userID ||
+		valueOrEmpty(order.PushStatus) != "success" {
+		return nil
+	}
+	receipt, err := s.repo.GetOrderSmsReceipt(ctx, order.ID, userID)
+	if err != nil {
+		log.Printf("[SmsNoticeService] read order sms receipt, order_id=%d: %v", order.ID, err)
+		return nil
+	}
+	return receipt
 }
 
 func (s *SmsNoticeService) Send(ctx context.Context, userID int, input SendSmsNoticeInput) (*models.SmsNotice, error) {
@@ -354,7 +369,7 @@ func (s *SmsNoticeService) sendMemberRemovalSms(ctx context.Context, userID int,
 	}
 	taskKey := fmt.Sprintf("MEMBER_REMOVAL_SMS:%d", input.OrderID)
 	now := time.Now()
-	channel, tag, trace := "SMS", "member_removal_sms", taskKey
+	channel, tag, trace := "SMS", memberRemovalSmsTag, taskKey
 	notice := &models.SmsNotice{Channel: &channel, BusinessTag: &tag, TraceID: &trace, OrderID: input.OrderID,
 		ProjectID: &removal.ProjectID, SenderID: userID, ReceiverID: removal.UserID,
 		Status: models.SmsNoticeStatusPending, StartedAt: &now}
@@ -372,12 +387,12 @@ func (s *SmsNoticeService) sendMemberRemovalSms(ctx context.Context, userID int,
 		s.releaseOrderPushClaim(ctx, input.OrderID, userID)
 		return nil, ErrInternal("create member removal sms record failed")
 	}
-	if err := s.recordOrderSmsTemplate(ctx, order.ID, "MEMBER_REMOVAL_THANKS"); err != nil {
+	if err := s.recordOrderSmsTemplate(ctx, order.ID, memberRemovalSmsTemplate); err != nil {
 		s.failPreparedNotice(ctx, notice, userID, err)
 		return nil, err
 	}
 	if err := applicationSubmitter.SubmitApplicationSms(ctx, messagecenter.ApplicationSmsRequest{
-		TaskKey: taskKey, TemplateCode: "MEMBER_REMOVAL_THANKS", Phone: strings.TrimSpace(*receiver.Phone), Nickname: nickname,
+		TaskKey: taskKey, TemplateCode: memberRemovalSmsTemplate, Phone: strings.TrimSpace(*receiver.Phone), Nickname: nickname,
 		ProjectTitle: removal.ProjectName, TeamRole: applicationSmsRoleName(removal.Role), BusinessTag: tag, TraceID: trace,
 	}); err != nil {
 		notice.Status = models.SmsNoticeStatusFailed
@@ -408,7 +423,7 @@ func (s *SmsNoticeService) recordOrderSmsTemplate(ctx context.Context, orderID i
 		"PROJECT_APPLICATION_REJECTED":           "项目申请不合适通知",
 		"PROJECT_APPLICATION_ACCEPTED":           "项目申请通过通知",
 		"PROJECT_APPLICATION_APPLICANT_REJECTED": "投递名片主动不合适",
-		"MEMBER_REMOVAL_THANKS":                  "管理团队移除感谢",
+		memberRemovalSmsTemplate:                 "管理团队移除感谢",
 	}
 	name := names[code]
 	if name == "" {
@@ -837,8 +852,8 @@ func (s *SmsNoticeService) redriveByOrder(ctx context.Context, userID, orderID i
 			}
 			nickname = displayName(sender)
 		}
-	case tag == "member_removal_sms":
-		templateCode = "MEMBER_REMOVAL_THANKS"
+	case tag == memberRemovalSmsTag:
+		templateCode = memberRemovalSmsTemplate
 		if notice.MemberRemovalID == nil {
 			return nil, ErrBadRequest("member removal metadata is unavailable")
 		}

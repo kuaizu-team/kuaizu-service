@@ -5,7 +5,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,6 +142,50 @@ func TestGetPhoneNumberRefreshesTokenOnInvalidCredential(t *testing.T) {
 	assert.Equal(t, "13800138000", phone)
 	assert.Equal(t, 2, tokenReqs)
 	assert.Equal(t, 2, phoneReqs)
+}
+
+func TestGenerateURLLinkTokenDeadline(t *testing.T) {
+	for _, stage := range []string{"initial", "refresh", "waiting"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := NewClientWithConfig("test-app", "test-secret")
+				client.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/wxa/generate_urllink" {
+						return jsonResponse(`{"errcode":42001}`), nil
+					}
+					select {
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					case <-time.After(5 * time.Second):
+						return jsonResponse(`{"access_token":"new","expires_in":7200}`), nil
+					}
+				})
+				switch stage {
+				case "refresh":
+					client.token, client.tokenExp = "old", time.Now().Add(time.Hour)
+				case "waiting":
+					// Another caller owns the token lock and should finish unaffected.
+					var owner sync.WaitGroup
+					defer owner.Wait()
+					owner.Go(func() {
+						token, err := client.GetAccessToken()
+						assert.NoError(t, err)
+						assert.Equal(t, "new", token)
+					})
+					synctest.Wait()
+				}
+
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				_, err := client.GenerateURLLink(ctx, URLLinkRequest{
+					Path: "pages/schedule/schedule", ExpireType: 1, ExpireInterval: 7,
+				})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, 3*time.Second, time.Since(start))
+			})
+		})
+	}
 }
 
 func TestGenerateURLLinkUsesPublishedCustomerServicePage(t *testing.T) {

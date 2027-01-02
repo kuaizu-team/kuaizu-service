@@ -111,6 +111,7 @@ CREATE TABLE `email_provider_config` (
 -- Table structure for table `email_task`
 --
 
+DROP TABLE IF EXISTS sms_delivery_receipt;
 DROP TABLE IF EXISTS `email_task`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
@@ -142,6 +143,17 @@ CREATE TABLE `email_task` (
   KEY `idx_email_task_identity_latest` (`channel`,`business_tag`,`trace_id`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='邮件发送任务表';
 /*!40101 SET character_set_client = @saved_cs_client */;
+
+CREATE TABLE IF NOT EXISTS sms_delivery_receipt (
+  email_task_id BIGINT NOT NULL,
+  provider_biz_id VARBINARY(255) NOT NULL,
+  status ENUM('pending', 'delivered', 'failed') DEFAULT NULL,
+  error_code VARCHAR(64) DEFAULT NULL,
+  next_check_at DATETIME NOT NULL,
+  PRIMARY KEY (email_task_id, provider_biz_id),
+  CONSTRAINT fk_sms_delivery_receipt_task
+    FOREIGN KEY (email_task_id) REFERENCES email_task(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 --
 -- Table structure for table `email_template`

@@ -238,6 +238,30 @@ func (r *SmsNoticeRepository) GetByOliveBranchRecordID(ctx context.Context, oliv
 	return r.getOne(ctx, `SELECT `+smsNoticeSelectColumns+` FROM olive_branch_sms_notice WHERE olive_branch_record_id = ? AND business_tag = 'olive_branch_sms_notice' ORDER BY id DESC LIMIT 1`, oliveBranchRecordID)
 }
 
+func (r *Repository) GetOrderSmsReceipt(ctx context.Context, orderID, senderID int) (*models.SmsDeliveryReceipt, error) {
+	if r.DB() == nil {
+		return nil, nil
+	}
+	const query = `
+		SELECT COALESCE(r.status, '') AS status, r.error_code
+		FROM olive_branch_sms_notice n
+		JOIN email_task t ON t.channel = n.channel AND t.business_tag = n.business_tag AND t.trace_id = n.trace_id
+		LEFT JOIN sms_delivery_receipt r ON r.email_task_id = t.id AND r.provider_biz_id = t.external_id AND t.status = 2
+		WHERE n.order_id = ? AND n.sender_id = ? AND n.channel = 'SMS'
+		ORDER BY t.id DESC LIMIT 1`
+	var receipt models.SmsDeliveryReceipt
+	if err := r.DB().GetContext(ctx, &receipt, query, orderID, senderID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if receipt.Status == "" {
+		return nil, nil
+	}
+	return &receipt, nil
+}
+
 func (r *SmsNoticeRepository) GetByOrderID(ctx context.Context, orderID int) (*models.SmsNotice, error) {
 	return r.getOne(ctx, `SELECT `+smsNoticeSelectColumns+` FROM olive_branch_sms_notice WHERE order_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`, orderID)
 }

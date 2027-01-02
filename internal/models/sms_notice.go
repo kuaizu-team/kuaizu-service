@@ -11,6 +11,11 @@ const (
 	SmsNoticeStatusFailed    SmsNoticeStatus = 3
 )
 
+type SmsDeliveryReceipt struct {
+	Status    string  `db:"status"`
+	ErrorCode *string `db:"error_code"`
+}
+
 type SmsNotice struct {
 	ID                  int             `db:"id"`
 	Channel             *string         `db:"channel"`

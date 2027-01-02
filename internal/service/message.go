@@ -30,6 +30,7 @@ type VersionUpdateBroadcastResult struct {
 }
 
 var errSubscribeClaimLost = errors.New("delivery claim lost")
+var errScheduleNoLongerDue = errors.New("schedule no longer due")
 
 type uncertainSubscribeDeliveryError struct{ err error }
 
@@ -183,6 +184,16 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 		page = *config.PagePath
 	}
 
+	var grantID int64
+	if bizKey == repository.ScheduleReminder || bizKey == repository.ScheduleBooking {
+		businessData, grantID, err = repository.NewScheduleRepository(s.repo.DB()).CurrentReminderData(ctx, delivery.ID, delivery.AttemptCount, bizKey, businessData)
+		if err != nil {
+			return config.TemplateID, err
+		}
+		if businessData == nil {
+			return config.TemplateID, permanentSubscribeDeliveryError{err: errScheduleNoLongerDue}
+		}
+	}
 	claimed, claimErr := s.repo.WxSubscribeDelivery.BeginDispatch(ctx, delivery.ID, delivery.AttemptCount)
 	if claimErr != nil {
 		return config.TemplateID, fmt.Errorf("persist dispatch intent: %w", claimErr)
@@ -198,9 +209,10 @@ func (s *MessageService) deliverSubscribeMsg(ctx context.Context, userID int, bi
 			if wxErr.ErrCode == 43101 { // User refuse to accept
 				log.Printf("[MessageService.sendSubscribeMsg] user %d rejected on WeChat, syncing local state", userID)
 				if syncErr := s.repo.SubscribeConfig.UpsertWithHistory(ctx, &models.SubscribeConfig{
-					UserID: userID,
-					BizKey: bizKey,
-					Status: models.SubscribeStatusReject,
+					UserID:  userID,
+					BizKey:  bizKey,
+					Status:  models.SubscribeStatusReject,
+					GrantID: grantID,
 				}, config.TemplateID, "reject", "wechat_send"); syncErr != nil {
 					log.Printf("[MessageService.sendSubscribeMsg] sync rejection history failed: %v", syncErr)
 				}
@@ -296,6 +308,13 @@ func (s *MessageService) finishSubscribeDelivery(delivery *models.WxSubscribeDel
 		return
 	}
 
+	if delivery.BizKey == repository.ScheduleReminder && errors.Is(sendErr, errScheduleNoLongerDue) {
+		// This attempt stopped before dispatch. A reopened occurrence can be reminded again.
+		if err := repository.NewScheduleRepository(s.repo.DB()).CancelUndispatchedReminder(ctx, delivery.ID, delivery.AttemptCount, templateID, sendErr.Error()); err != nil {
+			log.Printf("[WxSubscribeDelivery] cancel stale reminder id=%d failed: %v", delivery.ID, err)
+		}
+		return
+	}
 	var uncertain uncertainSubscribeDeliveryError
 	if errors.As(sendErr, &uncertain) {
 		if err := s.repo.WxSubscribeDelivery.MarkUnknown(ctx, delivery.ID, delivery.AttemptCount, templateID, sendErr.Error()); err != nil {
@@ -352,12 +371,14 @@ func (s *MessageService) GetMsgTemplatesByBizKeys(ctx context.Context, bizKeys [
 
 // SyncSubscribeStatus syncs user subscription status from frontend
 type TemplateSyncResult struct {
-	BizKey string
-	Result string // accept, reject, ban
+	RequestKey string
+	BizKey     string
+	Result     string // accept, reject, ban
 }
 
-func (s *MessageService) SyncSubscribeStatus(ctx context.Context, userID int, syncResults []TemplateSyncResult) error {
+func (s *MessageService) SyncSubscribeStatus(ctx context.Context, userID int, syncResults []TemplateSyncResult, checkDueSchedules bool) error {
 	var syncErrors []error
+	var reminderAccepted bool
 	for _, res := range syncResults {
 		config, err := s.repo.MsgTemplate.GetByBizKey(ctx, res.BizKey)
 		if err != nil {
@@ -377,15 +398,23 @@ func (s *MessageService) SyncSubscribeStatus(ctx context.Context, userID int, sy
 
 		// 2. Upsert
 		err = s.repo.SubscribeConfig.UpsertWithHistory(ctx, &models.SubscribeConfig{
-			UserID: userID,
-			BizKey: res.BizKey,
-			Status: status,
+			UserID:     userID,
+			BizKey:     res.BizKey,
+			RequestKey: res.RequestKey,
+			Status:     status,
 		}, config.TemplateID, res.Result, "client_sync")
 		if err != nil {
 			log.Printf("[MessageService.SyncSubscribeStatus] upsert failed for %s: %v", res.BizKey, err)
 			syncErrors = append(syncErrors, fmt.Errorf("sync %s: %w", res.BizKey, err))
 			continue
 		}
+		if res.BizKey == repository.ScheduleReminder && status == models.SubscribeStatusAccept {
+			reminderAccepted = true
+		}
+	}
+	// A save-time subscription must leave the new grant for the pending write.
+	if checkDueSchedules && reminderAccepted {
+		s.dispatchUserReminders(userID, false)
 	}
 	return errors.Join(syncErrors...)
 }

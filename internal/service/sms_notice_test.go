@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/jmoiron/sqlx"
 	"github.com/kuaizu-team/kuaizu-service/internal/messagecenter"
 	"github.com/kuaizu-team/kuaizu-service/internal/models"
@@ -16,6 +17,30 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOrderSmsReceiptScope(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	svc := NewSmsNoticeService(repository.New(sqlx.NewDb(db, "sqlmock")), nil, nil)
+	ctx := context.Background()
+	success, failed := "success", "failed"
+	order := &models.Order{ID: 37, UserID: 9, PushStatus: &success}
+	// No database access for unrelated users or unsuccessful submissions.
+	require.Nil(t, svc.OrderReceipt(ctx, 8, order))
+	order.PushStatus = &failed
+	require.Nil(t, svc.OrderReceipt(ctx, 9, order))
+	order.PushStatus = &success
+	for _, code := range []string{"OLIVE_BRANCH_SMS_NOTICE", "PROJECT_APPLICATION_ACCEPTED", "MEMBER_REMOVAL_THANKS", "FUTURE_SMS"} {
+		order.TemplateCode = &code
+		mock.ExpectQuery("JOIN email_task.*LEFT JOIN sms_delivery_receipt.*n.order_id = \\? AND n.sender_id = \\? AND n.channel = 'SMS' ORDER BY").WithArgs(37, 9).
+			WillReturnRows(sqlmock.NewRows([]string{"status", "error_code"}).AddRow("delivered", nil))
+		require.Equal(t, &models.SmsDeliveryReceipt{Status: "delivered"}, svc.OrderReceipt(ctx, 9, order))
+	}
+	mock.ExpectQuery("JOIN email_task").WithArgs(37, 9).WillReturnError(sql.ErrNoRows)
+	require.Nil(t, svc.OrderReceipt(ctx, 9, order))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 type fakeSmsNoticeSubmitter struct {
 	resp    *messagecenter.SmsNoticeResponse

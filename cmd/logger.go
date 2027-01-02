@@ -2,10 +2,36 @@ package cmd
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 	echomiddleware "github.com/labstack/echo/v4/middleware"
 )
+
+var scheduleSharePath = regexp.MustCompile(`(/schedule-social/(?:view|copy)/)[^/?#]+`)
+
+func logRequestURI(uri string) string {
+	uri = scheduleSharePath.ReplaceAllString(uri, "${1}[redacted]")
+	path, raw, ok := strings.Cut(uri, "?")
+	if !ok {
+		return uri
+	}
+	decoded, _ := url.PathUnescape(path)
+	if !strings.HasSuffix(strings.TrimSuffix(decoded, "/"), "/users/me/schedules") {
+		return uri
+	}
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return path + "?[redacted]"
+	}
+	if !query.Has("keyword") {
+		return uri
+	}
+	query.Set("keyword", "REDACTED")
+	return path + "?" + query.Encode()
+}
 
 func NewRequestLogger() echo.MiddlewareFunc {
 	return echomiddleware.RequestLoggerWithConfig(echomiddleware.RequestLoggerConfig{
@@ -32,6 +58,8 @@ func NewRequestLogger() echo.MiddlewareFunc {
 			if v.URI == "/health" {
 				return nil
 			}
+
+			v.URI = logRequestURI(v.URI)
 
 			// Method color
 			methodColor := cyan

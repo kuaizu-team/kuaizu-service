@@ -15,16 +15,25 @@ func (s *Server) SyncUserSubscription(ctx echo.Context) error {
 		return BadRequest(ctx, "参数解析失败")
 	}
 
+	var key string
+	if req.RequestKey != nil {
+		key = *req.RequestKey
+		if !scheduleRequestKey.MatchString(key) {
+			return BadRequest(ctx, "请求标识无效")
+		}
+	}
 	userID := GetUserID(ctx)
 	syncResults := make([]service.TemplateSyncResult, len(req.Templates))
 	for i, t := range req.Templates {
 		syncResults[i] = service.TemplateSyncResult{
-			BizKey: t.BizKey,
-			Result: string(t.Result),
+			RequestKey: key,
+			BizKey:     t.BizKey,
+			Result:     string(t.Result),
 		}
 	}
 
-	err := s.svc.Message.SyncSubscribeStatus(ctx.Request().Context(), userID, syncResults)
+	checkDue := req.CheckDueSchedules != nil && *req.CheckDueSchedules
+	err := s.svc.Message.SyncSubscribeStatus(ctx.Request().Context(), userID, syncResults, checkDue)
 	if err != nil {
 		return InternalError(ctx, "同步订阅状态失败")
 	}

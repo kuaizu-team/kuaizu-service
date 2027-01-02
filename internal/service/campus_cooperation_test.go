@@ -138,7 +138,7 @@ func TestCooperationClaimIsIdempotentEvenAfterOrderClosed(t *testing.T) {
 	s, m := cooperationTestService(t)
 	m.ExpectBegin()
 	expectCooperationAdmin(m, 2, []int{42})
-	m.ExpectQuery(`SELECT status FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("closed"))
+	m.ExpectQuery(`SELECT status,origin_school_id,promotion_status FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("closed"))
 	m.ExpectQuery(`SELECT id FROM campus_cooperation WHERE commercial_order_id=\? AND school_id=\?`).WithArgs(int64(3), 42).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(9))
 	m.ExpectQuery(`(?s)SELECT c.id.*WHERE c.id=\?`).WithArgs(int64(9)).WillReturnRows(cooperationRows(42))
 	m.ExpectCommit()
@@ -352,7 +352,7 @@ func TestCooperationSameOrderCanBeClaimedByDifferentSchools(t *testing.T) {
 			s, m := cooperationTestService(t)
 			m.ExpectBegin()
 			expectCooperationAdmin(m, 2, []int{schoolID})
-			m.ExpectQuery(`SELECT status FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("available"))
+			m.ExpectQuery(`SELECT status,origin_school_id,promotion_status FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow("available"))
 			m.ExpectQuery(`SELECT id FROM campus_cooperation WHERE commercial_order_id=\? AND school_id=\?`).WithArgs(int64(3), schoolID).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			m.ExpectExec(`INSERT INTO campus_cooperation`).WithArgs(int64(3), schoolID, 7).WillReturnResult(sqlmock.NewResult(9, 1))
 			m.ExpectQuery(`(?s)SELECT c.id.*WHERE c.id=\?`).WithArgs(int64(9)).WillReturnRows(cooperationRows(schoolID))
@@ -368,11 +368,50 @@ func TestCooperationSameOrderCanBeClaimedByDifferentSchools(t *testing.T) {
 	}
 }
 
+func expectPlatformOrderLock(m sqlmock.Sqlmock, wiki, school any, promotion string) {
+	m.ExpectQuery(regexp.QuoteMeta(`SELECT status,content_template,feishu_wiki_node_token,origin_school_id,promotion_status FROM commercial_order WHERE id=? FOR UPDATE`)).
+		WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status", "content_template", "feishu_wiki_node_token", "origin_school_id", "promotion_status"}).
+		AddRow("available", nil, wiki, school, promotion))
+}
+
+func TestPlatformEditResetsOnlySubmittedSchoolConsent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		school    any
+		promotion string
+		reset     bool
+	}{
+		{"submitted proposal", 42, "submitted", true},
+		{"local order", 42, "local", false},
+		{"published proposal", 42, "national", false},
+		{"platform order", nil, "national", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m := cooperationTestService(t)
+			m.ExpectBegin()
+			expectCooperationAdmin(m, 1, nil)
+			expectPlatformOrderLock(m, nil, tc.school, tc.promotion)
+			suffix := "updated_by=?"
+			if tc.reset {
+				suffix += ",promotion_status='local',promotion_consent_by=NULL,promotion_consent_at=NULL"
+			}
+			m.ExpectExec(regexp.QuoteMeta(suffix+" WHERE id=?")).WithArgs("改名", "公司", nil, nil, "available", nil, 7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectCommit()
+			if _, err := s.SaveOrder(t.Context(), 7, 3, CommercialOrderInput{Name: "改名", CompanyName: "公司"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestCommercialOrderEndRetractsPublishedSchools(t *testing.T) {
 	s, m := cooperationTestService(t)
 	m.ExpectBegin()
 	expectCooperationAdmin(m, 1, nil)
-	m.ExpectQuery(`SELECT status,content_template,feishu_wiki_node_token FROM commercial_order WHERE id=\? FOR UPDATE`).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status", "content_template", "feishu_wiki_node_token"}).AddRow("available", nil, nil))
+	expectPlatformOrderLock(m, nil, nil, "national")
 	m.ExpectExec(`UPDATE commercial_order SET`).WithArgs("商单", "企业", nil, nil, "ended", nil, 7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec(`UPDATE campus_cooperation SET published=0`).WithArgs(7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 2))
 	m.ExpectCommit()
@@ -565,7 +604,7 @@ func TestCooperationOrderBindingCannotChangeDuringUnresolvedSync(t *testing.T) {
 			s, m := cooperationTestService(t)
 			m.ExpectBegin()
 			expectCooperationAdmin(m, 1, nil)
-			m.ExpectQuery(regexp.QuoteMeta(`SELECT status,content_template,feishu_wiki_node_token FROM commercial_order WHERE id=? FOR UPDATE`)).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status", "content_template", "feishu_wiki_node_token"}).AddRow("available", nil, "oldnode1"))
+			expectPlatformOrderLock(m, "oldnode1", nil, "national")
 			// The running marker and ambiguous remote creation both fence rebinding,
 			// even before the remote app_token has been persisted.
 			m.ExpectQuery(regexp.QuoteMeta(`SELECT EXISTS(SELECT 1 FROM cooperation_feishu_target t JOIN campus_cooperation c ON c.id=t.cooperation_id WHERE c.commercial_order_id=? AND (t.app_token IS NOT NULL OR t.status IN ('running','needs_attention')))`)).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(blocked))
@@ -591,7 +630,7 @@ func TestCooperationOrderMetadataUpdateKeepsExistingBinding(t *testing.T) {
 	s, m := cooperationTestService(t)
 	m.ExpectBegin()
 	expectCooperationAdmin(m, 1, nil)
-	m.ExpectQuery(regexp.QuoteMeta(`SELECT status,content_template,feishu_wiki_node_token FROM commercial_order WHERE id=? FOR UPDATE`)).WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"status", "content_template", "feishu_wiki_node_token"}).AddRow("available", nil, "boundnode"))
+	expectPlatformOrderLock(m, "boundnode", nil, "national")
 	// An unchanged binding must not query or block on synchronization state.
 	m.ExpectExec(`UPDATE commercial_order SET`).WithArgs("改名商单", "企业", nil, "boundnode", "available", nil, 7, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectCommit()

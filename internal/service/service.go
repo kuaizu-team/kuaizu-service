@@ -28,6 +28,7 @@ type Services struct {
 	RegisterInvitation  *RegisterInvitationService
 	Interaction         *InteractionService
 	WelcomeEmail        *WelcomeEmailService
+	ScheduleLink        urlLinkGenerator
 	CustomerServiceLink *CustomerServiceLinkService
 	ProjectDetailLink   *ProjectDetailLinkService
 }
@@ -67,6 +68,7 @@ func New(repo *repository.Repository, deps *Dependencies) *Services {
 		RegisterInvitation:  NewRegisterInvitationService(repo, deps.MessageCenter, deps.MessageCenterInitError),
 		Interaction:         NewInteractionService(repo, message),
 		WelcomeEmail:        NewWelcomeEmailService(repo.WelcomeEmailDelivery, deps.MessageCenter, deps.MessageCenterInitError),
+		ScheduleLink:        deps.WechatClient,
 		CustomerServiceLink: NewCustomerServiceLinkService(deps.WechatClient),
 		ProjectDetailLink:   NewProjectDetailLinkService(deps.WechatClient, repo.Project),
 	}

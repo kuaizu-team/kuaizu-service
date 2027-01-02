@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -243,29 +244,43 @@ func (s *Service) run(cooperationID int64, adminID int) {
 	defer cancel()
 	ctx = withAdminID(ctx, adminID)
 	err := s.sync(ctx, cooperationID, adminID)
-	status, message := "succeeded", "申请已同步到商单文档下的学校表格"
+	s.finishSync(cooperationID, err, os.Stderr)
+}
+
+func (s *Service) finishSync(cooperationID int64, err error, stderr io.Writer) {
+	status, message := "succeeded", "报名数据已同步到商单文档下的学校报名表"
 	if err != nil {
 		status, message = "failed", "同步失败，请检查应用授权和表格权限"
 	}
 	if errors.Is(err, errNeedsAttention) {
 		status, message = "needs_attention", "远端创建结果待核对，请联系技术人员确认后重试"
 	}
+	var warning *syncWarning
+	if errors.As(err, &warning) {
+		status, message = "succeeded", warning.Error()
+	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer finishCancel()
 	if _, dbErr := s.db.ExecContext(finishCtx, `UPDATE cooperation_feishu_target SET status=?,message=?,synced_at=CASE WHEN ?='succeeded' THEN NOW() ELSE synced_at END WHERE cooperation_id=?`, status, message, status, cooperationID); dbErr != nil {
-		fmt.Fprintf(os.Stderr, "cooperation feishu status persistence failed cooperation=%d: %v\n", cooperationID, dbErr)
+		fmt.Fprintf(stderr, "cooperation feishu status persistence failed cooperation=%d: %v\n", cooperationID, dbErr)
 	}
-	if err != nil {
+	if warning != nil {
+		fmt.Fprintf(stderr, "cooperation feishu sync warning cooperation=%d\n", cooperationID)
+	} else if err != nil {
 		var apiErr *feishusync.APIError
 		if errors.As(err, &apiErr) {
-			fmt.Fprintf(os.Stderr, "cooperation feishu sync failed cooperation=%d error_type=%T feishu_http_status=%d feishu_code=%d\n", cooperationID, err, apiErr.Status, apiErr.Code)
+			fmt.Fprintf(stderr, "cooperation feishu sync failed cooperation=%d error_type=%T feishu_http_status=%d feishu_code=%d\n", cooperationID, err, apiErr.Status, apiErr.Code)
 		} else {
-			fmt.Fprintf(os.Stderr, "cooperation feishu sync failed cooperation=%d error_type=%T\n", cooperationID, err)
+			fmt.Fprintf(stderr, "cooperation feishu sync failed cooperation=%d error_type=%T\n", cooperationID, err)
 		}
 	}
 }
 
 var errNeedsAttention = errors.New("remote operation result needs reconciliation")
+
+type syncWarning struct{ message string }
+
+func (w *syncWarning) Error() string { return w.message }
 
 // Only confirmed authorization/rate-limit rejections are safe to retry without
 // a remote ID. A generic 4xx can still be an internal error (e.g. 1255001).
@@ -307,8 +322,8 @@ func (s *Service) sync(ctx context.Context, cooperationID int64, adminID int) er
 			return err
 		}
 	}
+	title := fmt.Sprintf("%s · %s · 活动报名", c.OrderName, c.SchoolName)
 	if needsWikiBase {
-		title := fmt.Sprintf("%s · %s · 合作申请", c.CompanyName, c.SchoolName)
 		nodeToken, appToken, createErr := s.createWikiBase(ctx, *c.FeishuWikiNodeToken, title)
 		if createErr != nil {
 			return creationError(createErr)
@@ -325,7 +340,7 @@ func (s *Service) sync(ctx context.Context, cooperationID int64, adminID int) er
 			ViewID  string `json:"default_view_id"`
 		}
 		path := "/open-apis/bitable/v1/apps/" + url.PathEscape(*t.AppToken) + "/tables"
-		body := map[string]any{"table": map[string]any{"name": "合作申请", "default_view_name": "合作申请", "fields": fields()}}
+		body := map[string]any{"table": map[string]any{"name": "活动报名", "default_view_name": "活动报名", "fields": fields()}}
 		if err = s.client.Call(ctx, http.MethodPost, path, body, &out); err != nil {
 			return creationError(err)
 		}
@@ -340,12 +355,33 @@ func (s *Service) sync(ctx context.Context, cooperationID int64, adminID int) er
 	if err = s.syncRecords(ctx, cooperationID, *t.AppToken, *t.TableID); err != nil {
 		return err
 	}
-	_, err = s.cleanup.CleanupDefaultBlocks(ctx, feishusync.Target{AppToken: *t.AppToken, TableID: *t.TableID}, func() error {
+	if _, err := s.cooperation.AdminDetail(ctx, adminID, cooperationID, false); err != nil {
+		return err
+	}
+	warnings := []string{}
+	node := strings.TrimPrefix(*t.DocBlockID, "wiki:")
+	if err := s.client.Call(ctx, http.MethodPatch, "/open-apis/drive/v1/files/"+url.PathEscape(node)+"?type=wiki", map[string]any{"new_title": title}, nil); err != nil {
+		warnings = append(warnings, "表格文件名称未更新")
+	}
+	exportTarget := feishusync.Target{AppToken: *t.AppToken, TableID: *t.TableID}
+	if t.ViewID != nil {
+		exportTarget.ViewID = *t.ViewID
+	}
+	if err := s.cleanup.RenameExportTable(ctx, exportTarget, "活动报名"); err != nil {
+		warnings = append(warnings, "数据表或默认视图名称未更新")
+	}
+	cleanupWarning, err := s.cleanup.CleanupDefaultBlocks(ctx, exportTarget, func() error {
 		_, err := s.cooperation.AdminDetail(ctx, adminID, cooperationID, false)
 		return err
 	})
 	if err != nil {
 		return err
+	}
+	if cleanupWarning {
+		warnings = append(warnings, "默认项目未清理，请检查飞书权限及服务日志")
+	}
+	if len(warnings) > 0 {
+		return &syncWarning{message: "报名数据已同步；" + strings.Join(warnings, "；")}
 	}
 	return nil
 }

@@ -83,14 +83,39 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.NamedExecContext(ctx, `
+	if config.RequestKey != "" && source == "client_sync" && (config.BizKey == ScheduleBooking || config.BizKey == ScheduleReminder) {
+		request := scheduleRequest{config.UserID, config.BizKey, config.RequestKey}
+		if _, replay, err := request.reserve(ctx, tx, result); err != nil || replay {
+			return err
+		}
+	}
+
+	// Serialize with client_sync on the same subscription row. A delayed 43101
+	// cannot revoke grants accepted after this send started, even in the same second.
+	var newer, available int64
+	if source == "wechat_send" && result == "reject" && (config.BizKey == ScheduleReminder || config.BizKey == ScheduleBooking) {
+		var id int64
+		if err := tx.GetContext(ctx, &id, "SELECT id FROM subscribe WHERE user_id=? AND biz_key=? FOR UPDATE", config.UserID, config.BizKey); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		// Lock before taking the read snapshot so concurrent debits cannot be missed.
+		if err := tx.GetContext(ctx, &id, "SELECT rejected_through FROM schedule_reminder_quota WHERE user_id=? AND biz_key=? FOR UPDATE", config.UserID, config.BizKey); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*),COUNT(*)-COUNT(e.delivery_id)"+reminderGrants+" AND h.id>?", config.UserID, config.BizKey, config.GrantID).Scan(&newer, &available); err != nil {
+			return err
+		}
+	}
+	if newer == 0 {
+		if _, err := tx.NamedExecContext(ctx, `
 		INSERT INTO subscribe (user_id, biz_key, status)
 		VALUES (:user_id, :biz_key, :status)
 		ON DUPLICATE KEY UPDATE
 			status = VALUES(status),
 			updated_at = CURRENT_TIMESTAMP
 	`, config); err != nil {
-		return fmt.Errorf("upsert subscribe config: %w", err)
+			return fmt.Errorf("upsert subscribe config: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO wx_subscribe_status_history
@@ -98,6 +123,17 @@ func (r *SubscribeConfigRepository) UpsertWithHistory(ctx context.Context, confi
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, config.UserID, config.BizKey, templateID, result, config.Status, source); err != nil {
 		return fmt.Errorf("record subscribe status history: %w", err)
+	}
+	if config.BizKey == ScheduleBooking || config.BizKey == ScheduleReminder {
+		if source == "client_sync" && result == "accept" {
+			_, err = tx.ExecContext(ctx, "INSERT INTO schedule_reminder_quota(user_id,biz_key,remaining) VALUES(?,?,1) ON DUPLICATE KEY UPDATE remaining=remaining+1", config.UserID, config.BizKey)
+		} else if source == "wechat_send" && result == "reject" {
+			_, err = tx.ExecContext(ctx, `UPDATE schedule_reminder_quota SET remaining=LEAST(remaining,?),
+ rejected_through=GREATEST(rejected_through,?) WHERE user_id=? AND biz_key=?`, available, config.GrantID, config.UserID, config.BizKey)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit subscribe status transaction: %w", err)
